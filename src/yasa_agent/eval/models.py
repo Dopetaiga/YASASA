@@ -279,7 +279,15 @@ class EvalReport(_ExperimentReport):
     baselines: list[BaselineResult]
 
 
-AnyEvalReport = EvalReport | EvalReportV1
+class EvalReportV12(_ExperimentReport):
+    """Target 1.2 EvalReport contract adding required top-level elapsed_ms."""
+
+    schema_version: Literal["1.2", "1.2-draft"] = "1.2"
+    elapsed_ms: _Count
+    baselines: list[BaselineResult]
+
+
+AnyEvalReport = EvalReportV12 | EvalReport | EvalReportV1
 
 
 def parse_eval_report_json(raw: str | bytes | Mapping[str, Any]) -> AnyEvalReport:
@@ -297,11 +305,12 @@ def parse_eval_report_json(raw: str | bytes | Mapping[str, Any]) -> AnyEvalRepor
         return EvalReportV1.model_validate(data)
     if version in ("1.1", "1.1-draft"):
         return EvalReport.model_validate(data)
+    if version in ("1.2", "1.2-draft"):
+        return EvalReportV12.model_validate(data)
     raise ValueError("Unsupported EvalReport schema_version")
 
 
-class EvolutionRunReport(_ExperimentReport):
-    schema_version: Literal["1.0", "1.0-draft"] = "1.0"
+class _EvolutionRunReport(_ExperimentReport):
     stop_reason: EvolutionStopReason
     dry_run: StrictBool
     initial_baseline: BaselineResultV1 | None = None
@@ -338,6 +347,39 @@ class EvolutionRunReport(_ExperimentReport):
             if self.final_baseline != self.initial_baseline:
                 raise ValueError("Without commits the initial_baseline must remain effective")
         return self
+
+
+class EvolutionRunReport(_EvolutionRunReport):
+    model_config = ConfigDict(title="EvolutionRunReport")
+    schema_version: Literal["1.0", "1.0-draft"] = "1.0"
+
+
+class EvolutionRunReportV11(_EvolutionRunReport):
+    """Target 1.1 EvolutionRunReport contract adding required top-level elapsed_ms."""
+
+    schema_version: Literal["1.1", "1.1-draft"] = "1.1"
+    elapsed_ms: _Count
+
+
+AnyEvolutionReport = EvolutionRunReportV11 | EvolutionRunReport
+
+
+def parse_evolution_report_json(raw: str | bytes | Mapping[str, Any]) -> AnyEvolutionReport:
+    """Dispatch EvolutionRunReport by explicit version without upgrading historical data."""
+    if isinstance(raw, (str, bytes)):
+        data = json.loads(raw)
+    elif isinstance(raw, Mapping):
+        data = dict(raw)
+    else:
+        raise TypeError(f"Unsupported EvolutionRunReport input type: {type(raw).__name__}")
+    if not isinstance(data, dict):
+        raise ValueError("EvolutionRunReport JSON payload must be an object")
+    version = data.get("schema_version")
+    if version in ("1.0", "1.0-draft"):
+        return EvolutionRunReport.model_validate(data)
+    if version in ("1.1", "1.1-draft"):
+        return EvolutionRunReportV11.model_validate(data)
+    raise ValueError("Unsupported EvolutionRunReport schema_version")
 
 
 def export_eval_report_v1_json_schema() -> dict[str, Any]:

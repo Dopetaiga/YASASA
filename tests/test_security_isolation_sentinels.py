@@ -372,11 +372,12 @@ def test_full_chain_security_isolation_zero_leakage(
     assert not (caller_cwd / "logs").exists()
 
     # 5. Audit reports + advisory draft: ZERO sentinels
+    audit_run_dir = out_dir / report.run_id
     for report_file in (
-        out_dir / "audit_report.json",
-        out_dir / "audit_report.md",
-        out_dir / "audit_report.html",
-        out_dir / "advisories" / f"{report.verdicts[0].finding_id}.md",
+        audit_run_dir / "audit_report.json",
+        audit_run_dir / "audit_report.md",
+        audit_run_dir / "audit_report.html",
+        audit_run_dir / "advisories" / f"{report.verdicts[0].finding_id}.md",
     ):
         assert report_file.is_file()
         _assert_zero_sentinels(report_file.read_text(encoding="utf-8"), report_file.name)

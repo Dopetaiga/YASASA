@@ -191,10 +191,12 @@ def test_preserve_redacted_report_contract(
 def test_write_and_round_trip(report: AuditReport, tmp_path: Path) -> None:
     output = tmp_path / "nested" / "result"
     paths = write_reports(report, output)
+    run_dir = output / report.run_id
     assert paths == RenderedReportPaths(
-        output / "audit_report.json", output / "audit_report.md", output / "audit_report.html"
+        run_dir / "audit_report.json", run_dir / "audit_report.md", run_dir / "audit_report.html"
     )
-    assert set(output.iterdir()) == {paths.json_path, paths.markdown_path, paths.html_path}
+    assert set(output.iterdir()) == {run_dir}
+    assert set(run_dir.iterdir()) == {paths.json_path, paths.markdown_path, paths.html_path}
     document = paths.json_path.read_text(encoding="utf-8")
     parsed_doc = json.loads(document)
     assert len(parsed_doc) == 17
@@ -398,7 +400,11 @@ def test_redaction_preserves_finding_associations(report: AuditReport) -> None:
         assert text.index("read_item()") < text.index("different_source()")
 
 
-def test_write_error_preserves_status_and_hides_path(report: AuditReport, tmp_path: Path) -> None:
+def test_write_error_preserves_status_and_hides_path(
+    report: AuditReport, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
     occupied = tmp_path / "private-path"
     occupied.write_text("occupied", encoding="utf-8")
     report.run_status = "PARTIAL"
@@ -407,17 +413,42 @@ def test_write_error_preserves_status_and_hides_path(report: AuditReport, tmp_pa
     assert isinstance(error.value, OSError)
     assert "private-path" not in str(error.value)
     assert occupied.read_text(encoding="utf-8") == "occupied"
-    (tmp_path / "audit_report.html").mkdir()
-    with pytest.raises(ReportWriteError, match="audit_report.html"):
+
+    existing_run = tmp_path / report.run_id
+    existing_run.mkdir()
+    (existing_run / "audit_report.json").write_text("prior", encoding="utf-8")
+    with pytest.raises(ReportWriteError, match="PARTIAL"):
         write_reports(report, tmp_path)
-    assert not (tmp_path / "audit_report.json").exists()
-    assert not (tmp_path / "audit_report.md").exists()
+    assert (existing_run / "audit_report.json").read_text(encoding="utf-8") == "prior"
+
+    real_replace = os.replace
+
+    def fail_html(src, dst):
+        if Path(dst).name == "audit_report.html":
+            raise OSError("private-failure")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", fail_html)
+    fresh = report.model_copy(update={"run_id": "fresh-run"})
+    with pytest.raises(ReportWriteError, match="audit_report.html"):
+        write_reports(fresh, tmp_path)
+    assert not (tmp_path / "fresh-run" / "audit_report.json").exists()
+    assert not list((tmp_path / "fresh-run").glob("tmp*"))
 
 
 def test_output_file_link_does_not_overwrite_target(report: AuditReport, tmp_path: Path) -> None:
     original = tmp_path / "original"
     original.write_text("unchanged", encoding="utf-8")
-    (tmp_path / "audit_report.json").symlink_to(original)
-    paths = write_reports(report, tmp_path)
-    assert not paths.json_path.is_symlink()
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    (tmp_path / report.run_id).symlink_to(real_dir)
+    with pytest.raises(ReportWriteError, match=report.run_status):
+        write_reports(report, tmp_path)
+    assert list(real_dir.iterdir()) == []
+
+    link_root = tmp_path / "link_root"
+    link_root.symlink_to(real_dir)
+    with pytest.raises(ReportWriteError, match=report.run_status):
+        write_reports(report, link_root)
     assert original.read_text(encoding="utf-8") == "unchanged"
+    assert list(real_dir.iterdir()) == []

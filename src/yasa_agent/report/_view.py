@@ -2,7 +2,7 @@
 
 from collections.abc import Mapping
 
-from ..models import AnyAuditReport, AuditReport, AuditVerdictV1
+from ..models import AnyAuditReport, AuditReport, AuditReportV13, AuditVerdictV1
 
 HIGH = "HIGH_CONFIDENCE"
 REVIEW = "NEEDS_REVIEW_UNVERIFIED"
@@ -55,6 +55,7 @@ class ReportView:
         report: AnyAuditReport,
         *,
         advisory_links: Mapping[str, str] | None = None,
+        show_elapsed: bool = True,
     ):
         scan = report.scan_diagnostics
         usage = report.telemetry
@@ -70,11 +71,19 @@ class ReportView:
             self.groups[verdict.status].append(verdict)
         self.groups[HIGH].sort(key=lambda item: item.confidence or 0.0, reverse=True)
         audit_mode_entry = (
-            {"审计模式 audit_mode": report.audit_mode} if isinstance(report, AuditReport) else {}
+            {"审计模式 audit_mode": report.audit_mode}
+            if isinstance(report, (AuditReport, AuditReportV13))
+            else {}
+        )
+        elapsed_entry = (
+            {"运行耗时 elapsed_ms": f"{report.elapsed_ms} ms"}
+            if show_elapsed and isinstance(report, AuditReportV13)
+            else {}
         )
         self.summary = {
             "运行状态 run_status": report.run_status,
             **audit_mode_entry,
+            **elapsed_entry,
             "目标 target_repo_name": report.target_repo_name,
             "run_id": report.run_id,
             "created_at": report.created_at.isoformat(),

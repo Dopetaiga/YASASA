@@ -1,0 +1,100 @@
+# 实验报告发布与独立展示
+
+## MODIFIED Requirements
+
+### Requirement: 两命令输出路径和文件集
+两命令 MUST 支持 `--dataset`、`--output`、`--offline`，在目标仓与原资产外的 `<dir>/<run_id>/` 写出结果，每次创建独立目录，默认根目录为 `eval_runs/`。`evolve` 另支持 `--max-rounds` 和 `--dry-run`，演练仍执行副本门禁并导出报告。
+
+#### Scenario: 评测输出
+- **WHEN** 执行 `yasa-agent eval --dataset <manifest> --output <dir>`
+- **THEN** 写入 `<dir>/<run_id>/eval_report.{json,md,html}`，不生成轮次账本或线索文档
+
+#### Scenario: 进化输出
+- **WHEN** 执行 `yasa-agent evolve --dataset <manifest> --output <dir> --max-rounds 1 --dry-run`
+- **THEN** 写入 `<dir>/<run_id>/evolution_report.{json,md,html}`、同目录的 `yasa_engine_leads.md` 与实际发生的 `round_<k>/` 账本。仅 `eval/reporting.py` 写出线索文档，无线索时明确显示为空
+
+#### Scenario: 运行目录及完成标志
+- **WHEN** 发布任一类实验报告，或同一运行目录已存在
+- **THEN** CLI 返回实际文件路径。已存在的运行目录不得复用或覆盖，目录冲突以写入失败处理。顶层 JSON 是最后发布的文件，不自动创建反馈
+
+### Requirement: 退出码和部分写入可见性
+两命令 MUST 按原运行状态映射退出码，输出逐文件临时暂存后用 `os.replace` 替换。先写展示文件和附属文件，最后原子发布顶层 JSON。任一报告、线索、Diff 或账本写出失败均优先退出 5，保留原运行状态，不承诺整组文件同时可见。
+
+#### Scenario: 写出成功
+- **WHEN** 输出完成
+- **THEN** `COMPLETED` 退出 0，内部错误或提交中止 `ABORTED_ERROR` 退出 1，配置、依赖、清单或泄漏错误 `CONFIG_ERROR` 退出 2，严重引擎或基准失败 `ENGINE_ERROR/TIMED_OUT/INVALID_OUTPUT` 退出 3，部分完成或预算熔断 `PARTIAL` 退出 4
+
+#### Scenario: 后续文件写出失败
+- **WHEN** 原状态对应 0、1、2、3 或 4，创建目录、暂存或替换任一输出文件失败
+- **THEN** 抛出 `ReportWriteError`，CLI 优先退出 5，终端显示原状态、脱敏错误及可能已可见的文件，不将资产提交错误本身当作报告写入失败。已发布的附件可以保留，不得留下本次新的顶层 JSON 或改写已有运行
+
+#### Scenario: 终端计时覆盖最后一次写出
+- **WHEN** 任一命令从进入执行函数开始按单调时钟计时，执行用时 1000 ms，展示文件和附件写入 200 ms，最终 JSON 序列化与发布 5 ms
+- **THEN** 发布成功后终端显示 `ElapsedMs=1205`。现行默认版本不增加字段，目标版本在最终序列化前取 `elapsed_ms=1200`。每次只发布一次顶层 JSON，不回填终端值
+
+#### Scenario: 完整报告超过本地统计上限
+- **WHEN** 任一顶层 JSON 大于 16 MiB
+- **THEN** 完整发布，CLI 提示该报告不参与本地反馈和统计，不改变原运行退出码
+
+### Requirement: 公共版本与严格数据契约
+新增与演进的 Pydantic 模型 MUST 继承 `_Record`，拒绝额外字段、非有限浮点数和负计数，隐藏错误输入。`created_at` 必须带时区且归一化为 UTC。系统 MUST 严格隔离嵌套模型版本。`EvolutionRunReport 1.0` 保持冻结且引用 `BaselineResultV1` 和 `CaseEvalOutcomeV1`。保留 `EvalReportV1` 的 `1.0` 结构与冻结的 `EvalReport 1.1`。目标 `EvalReport 1.2`、`EvolutionRunReport 1.1` 仅在各自上一版根对象添加必填 `elapsed_ms`，不改变嵌套对象。
+
+#### Scenario: 校验时间及非法输入
+- **WHEN** 输入 `2026-12-26T16:00:00+08:00` 并往返序列化，或向 `EvalReportV1` / `EvolutionRunReport 1.0` 传入 `"yasa_agent_locator"` 或 `language` 扩展字段
+- **THEN** 时间输出表示 `2026-12-26T08:00:00Z` 的 UTC 时间，拒绝无时区时间、NaN、Infinity、负计数和未知键；历史 `1.0` 模型 MUST 拒绝 `1.1` 新增基线名与扩展字段，错误不回显输入
+
+#### Scenario: 归档前独立冻结
+- **WHEN** 核对已归档版本的冻结及回归记录
+- **THEN** `EvalReport 1.0`、`EvalReport 1.1` 和 `EvolutionRunReport 1.0` 三份 Schema 与历史基准逐字节一致。此场景只核对已完成的冻结结果，不触发重新冻结或默认版本变更
+
+#### Scenario: 实验报告分别切换默认版本
+- **WHEN** 本次离线验收完成，评测和进化的目标版本尚未正式启用
+- **THEN** 默认输出分别为 `EvalReport 1.1` 和 `EvolutionRunReport 1.0`，均不含 `elapsed_ms`。允许用合成输入验证目标版本的序列化和展示。仅接受冻结版本的消费者继续拒绝未冻结输入
+- **AND** 两类报告各自完成正式冻结及消费者验证后才可切换。只切换评测时，进化仍输出 `1.0`，反之亦然。草案不得作为默认版本
+
+#### Scenario: 实验报告的运行耗时
+- **WHEN** 分别读取目标 `EvalReport 1.2`、`EvolutionRunReport 1.1`，新增根字段为 `{"elapsed_ms":1200}`
+- **THEN** 解析、脱敏与序列化保留 `elapsed_ms`。它是从执行入口至最终 JSON 序列化前的严格非负整数毫秒。缺失、null、负数、布尔值、浮点数及字符串均拒绝。根对象沿用原有顶层用量，不复制人工反馈
+
+### Requirement: EvalReport 独立往返
+`eval_report.json` MUST 以 `EvalReport`（目标 `1.2`，现行 `1.1` 和历史 `1.0` 沿用原结构）为根对象，保留全部既定根字段，并在 `1.1` 和 `1.2` 中支持 6 条 `BaselineKind` 与 `CaseEvalOutcome.language`。`parse_eval_report_json()` 与 `sanitize_eval_report()` MUST 按版本精确分派与脱敏往返，不将历史 `1.0` 强行改写为 `1.1`。
+
+#### Scenario: 正常与配置失败结果
+- **WHEN** 分别往返读取历史 `1.0` 评测报告、既有 `1.1`（含 6 路基线与 `language`）评测报告以及清单加载失败的 JSON
+- **THEN** 历史 `1.0` 保持原结构；既有 `1.1` 保留各基线分组指标、资产标识与带 `language` 的样本结果；失败报告为 `CONFIG_ERROR`、`baselines=[]`，未知版本或指纹按可空约定填 `null` 并说明原因，不接受进化专属字段
+
+#### Scenario: 新评测版本往返
+- **WHEN** 读取 `1.2` 评测报告并重新序列化
+- **THEN** 保留`elapsed_ms`及原有顶层数据，不能将基线内的调用和用量再累计到顶层
+
+### Requirement: EvolutionRunReport 独立往返
+`evolution_report.json` MUST 以 `EvolutionRunReport` 为唯一根对象。目标 `1.1` 仅新增 `elapsed_ms`，保留 `schema_version`、`run_id`、`created_at`、`app_version`、`yasa_version`、`dataset_name`、`dataset_fingerprint`、`config_fingerprint`、`run_status`、`stop_reason`、`dry_run`、`initial_baseline`、`final_baseline`、`rounds`、`upstream_leads`、`total_tokens`、`total_llm_calls`、`tokens_by_tier`、`usage_status`、`cache_hits`、`cache_misses` 和 `warnings`。
+
+#### Scenario: 进化启动失败或提前中止
+- **WHEN** 启动期 `CONFIG_ERROR` 或初始基线产生前 `ABORTED_ERROR`
+- **THEN** 两个基线字段允许为 `null`，无轮次和线索时分别为空列表，保留停止原因和警示，不构造零值基线
+
+#### Scenario: 正常进化与未评测轮次
+- **WHEN** 读取含有效评测、`REJECTED_PRECHECK` 或 `NO_CANDIDATE` 轮次的进化 JSON
+- **THEN** 保留初始和最终生效基线、归因、资产哈希链与提交结果，后两类轮次的 `train_metrics` 和 `holdout_metrics` 均为 `null`，不填零或借用上一轮数据
+
+#### Scenario: 新进化版本往返
+- **WHEN** 读取 `1.1` 进化报告并重新序列化
+- **THEN** 保留`elapsed_ms`、顶层用量和原有轮次数据，不启动进化或重复计入轮次用量
+
+## ADDED Requirements
+
+### Requirement: 实验结果与执行环境分离
+`EvalReport`（现行 `1.1`、目标 `1.2`）和 `EvolutionRunReport`（现行 `1.0`、目标 `1.1`） MUST 支持在空工作目录中通过 Python 读取内存 JSON、往返序列化及生成现有 Markdown 和 HTML。只需数据契约、脱敏、展示依赖及随包模板。纯展示不得加载 CLI、运行器、网关、工具、业务流程、评测执行或 RSI，不访问数据集、工作树、外部配置和网络，不产生新实验。
+
+#### Scenario: 新进程展示两类实验报告
+- **WHEN** 分别在新的独立进程中禁止执行组件导入、子进程和网络，逐一传入两类报告的现行及目标版本样例，包含有效运行编号、状态与用量
+- **THEN** 每份 JSON 往返后内容一致，Markdown 和 HTML 均保留相应运行编号、状态和顶层用量，页面无需外部资源，无磁盘写入
+
+#### Scenario: 失败和缺失数据保持原意
+- **WHEN** 评测超时或中止，某轮没有指标，或记录中包含模拟凭据
+- **THEN** 保留原有失败状态、未知数据及拒绝结果，缺失值不画作零点，不推断成功，不展示模拟凭据，不通过执行引擎或模型补全
+
+#### Scenario: 输入校验或脱敏失败
+- **WHEN** 输入不支持的版本、非有限数值或触发脱敏错误
+- **THEN** 解析或渲染失败且不返回半份结果，不启动额外文件读取或重试。纯内存渲染不承诺进程级内存硬上限，已有受限文件入口的大小和路径限制保持生效

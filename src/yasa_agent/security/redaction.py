@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Iterable, Sequence
+from typing import TYPE_CHECKING
 from urllib.parse import parse_qsl, unquote, urlsplit
 
-from ..config import Endpoint
+if TYPE_CHECKING:
+    from ..config import Endpoint
 
 REDACTION_POLICY_VERSION = "redaction_v3"
 REDACTED_TOKEN = "[REDACTED]"

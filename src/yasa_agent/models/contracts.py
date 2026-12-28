@@ -322,7 +322,14 @@ class AuditReport(_AuditReport[AuditVerdict]):
     schema_version: Literal["1.2", "1.2-draft"] = "1.2"
 
 
-AnyAuditReport = AuditReport | AuditReportV11 | AuditReportV1
+class AuditReportV13(_AuditReport[AuditVerdict]):
+    """Target 1.3 AuditReport contract adding required top-level elapsed_ms."""
+
+    schema_version: Literal["1.3", "1.3-draft"] = "1.3"
+    elapsed_ms: Annotated[int, Field(strict=True, ge=0)]
+
+
+AnyAuditReport = AuditReportV13 | AuditReport | AuditReportV11 | AuditReportV1
 
 
 def parse_audit_report_json(raw: str | bytes | Mapping[str, Any]) -> AnyAuditReport:
@@ -342,6 +349,8 @@ def parse_audit_report_json(raw: str | bytes | Mapping[str, Any]) -> AnyAuditRep
         return AuditReportV11.model_validate(data)
     if version in ("1.2", "1.2-draft"):
         return AuditReport.model_validate(data, context="report")
+    if version in ("1.3", "1.3-draft"):
+        return AuditReportV13.model_validate(data, context="report")
     raise ValueError("Unsupported AuditReport schema_version")
 
 

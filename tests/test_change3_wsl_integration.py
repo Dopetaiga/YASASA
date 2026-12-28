@@ -272,13 +272,14 @@ def test_real_wsl_yasa_agent_cross_file_investigation_and_isolation(
     )
 
     # Advisory draft generated and linked
-    adv_file = out_dir / "advisories" / f"{v0.finding_id}.md"
+    run_dir = out_dir / report.run_id
+    adv_file = run_dir / "advisories" / f"{v0.finding_id}.md"
     assert adv_file.is_file()
-    md_text = (out_dir / "audit_report.md").read_text(encoding="utf-8")
-    html_text = (out_dir / "audit_report.html").read_text(encoding="utf-8")
+    md_text = (run_dir / "audit_report.md").read_text(encoding="utf-8")
+    html_text = (run_dir / "audit_report.html").read_text(encoding="utf-8")
     assert f"advisories/{v0.finding_id}.md" in md_text
     assert f"advisories/{v0.finding_id}.md" in html_text
-    AuditReport.model_validate_json((out_dir / "audit_report.json").read_text(encoding="utf-8"))
+    AuditReport.model_validate_json((run_dir / "audit_report.json").read_text(encoding="utf-8"))
 
     # Zero sensitive leakage across all surfaces
     sentinels = (
@@ -291,7 +292,7 @@ def test_real_wsl_yasa_agent_cross_file_investigation_and_isolation(
     surfaces: list[tuple[str, str]] = [
         ("terminal", "\n".join(lines)),
         ("cache_db", cache_db.read_bytes().decode("utf-8", errors="replace")),
-        ("audit_json", (out_dir / "audit_report.json").read_text(encoding="utf-8")),
+        ("audit_json", (run_dir / "audit_report.json").read_text(encoding="utf-8")),
         ("audit_md", md_text),
         ("audit_html", html_text),
         ("advisory_md", adv_file.read_text(encoding="utf-8")),

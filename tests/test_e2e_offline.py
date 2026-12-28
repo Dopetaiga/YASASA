@@ -167,12 +167,13 @@ def test_offline_e2e_completed_repeat_cache_hit_and_zero_repo_mutation(tmp_path:
     assert http_calls == 2
 
     # Round-trip JSON + self-contained HTML & MD checks
+    run_dir1 = out_run1 / report1.run_id
     loaded = AuditReport.model_validate_json(
-        (out_run1 / "audit_report.json").read_text(encoding="utf-8")
+        (run_dir1 / "audit_report.json").read_text(encoding="utf-8")
     )
     assert loaded.run_id == report1.run_id
-    html = (out_run1 / "audit_report.html").read_text(encoding="utf-8")
-    md = (out_run1 / "audit_report.md").read_text(encoding="utf-8")
+    html = (run_dir1 / "audit_report.html").read_text(encoding="utf-8")
+    md = (run_dir1 / "audit_report.md").read_text(encoding="utf-8")
     assert "os.system(cmd)" in html
     assert "os.system(cmd)" in md
     assert "http://" not in html and "https://" not in html
@@ -232,7 +233,7 @@ def test_offline_e2e_partial_and_failed_reports(tmp_path: Path) -> None:
     assert rep_p.run_status == "PARTIAL"
     assert len(rep_p.scan_diagnostics.parse_failures) == 2
     assert rep_p.verdicts[0].status == "BUDGET_SKIPPED"
-    assert (out_partial / "audit_report.html").is_file()
+    assert (out_partial / rep_p.run_id / "audit_report.html").is_file()
 
     # Failed run: missing SARIF & summary -> INVALID_OUTPUT -> exit 3 + diagnostic report
     sim_empty_fail = tmp_path / "sim_invalid.py"
@@ -249,4 +250,4 @@ def test_offline_e2e_partial_and_failed_reports(tmp_path: Path) -> None:
     assert code_f == 3
     assert rep_f is not None
     assert rep_f.run_status == "INVALID_OUTPUT"
-    assert (out_fail / "audit_report.json").is_file()
+    assert (out_fail / rep_f.run_id / "audit_report.json").is_file()

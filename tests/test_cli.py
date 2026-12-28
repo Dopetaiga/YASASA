@@ -178,12 +178,13 @@ def test_audit_exit_codes_0_2_3_4_5_and_terminal_redaction(tmp_path: Path) -> No
     )
     assert code == 0
     assert report is not None
-    assert (out0 / "audit_report.json").is_file()
-    assert (out0 / "audit_report.md").is_file()
-    assert (out0 / "audit_report.html").is_file()
+    run_dir0 = out0 / report.run_id
+    assert (run_dir0 / "audit_report.json").is_file()
+    assert (run_dir0 / "audit_report.md").is_file()
+    assert (run_dir0 / "audit_report.html").is_file()
     assert secret not in "\n".join(lines)
-    assert secret not in (out0 / "audit_report.json").read_text(encoding="utf-8")
-    AuditReport.model_validate_json((out0 / "audit_report.json").read_text(encoding="utf-8"))
+    assert secret not in (run_dir0 / "audit_report.json").read_text(encoding="utf-8")
+    AuditReport.model_validate_json((run_dir0 / "audit_report.json").read_text(encoding="utf-8"))
 
     # Exit 2: CONFIG_ERROR (output_dir inside target repo -> ZERO files written inside repo!)
     from yasa_agent.runner import compute_directory_fingerprint

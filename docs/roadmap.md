@@ -1,6 +1,6 @@
-# YASA-Agent 长期演进路线图（Roadmap V3.0）
+# YASA-Agent 历史演进路线图（Roadmap V3.0）
 
-本文档对齐 [architecture.md](./architecture.md) 与 [个人参赛与开源成长战略](./strategy/2026-2027-开源安全奖励计划-个人参赛与开源成长战略-V1.0.md)，记录 Change 1–7 已落地的真实能力与归档里程碑。
+> **历史范围说明**：本文档仅记录 Change 1–7 已落地的阶段性里程碑与归档检查清单；现行 CLI 使用、报告目录、`feedback` / `stats` 与测试分组入口请以根 [README.md](../README.md) 为准。本文档同时对齐 [architecture.md](./architecture.md) 历史架构快照。
 
 ---
 

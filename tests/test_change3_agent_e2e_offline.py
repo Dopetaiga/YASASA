@@ -213,7 +213,7 @@ def test_single_shot_vs_agent_custom_runtime_and_advisory_drafts(tmp_path: Path)
     assert rep_ss.audit_mode == "single_shot"
     assert single_shot_calls == 1
     assert rep_ss.verdicts[0].status == "FALSE_POSITIVE"
-    assert not (out_ss / "advisories").exists()
+    assert not (out_ss / rep_ss.run_id / "advisories").exists()
 
     # 2. agent mode calls read_symbol_definition("shell_exec_tool") -> finds os.system
     agent_turns = 0
@@ -348,19 +348,20 @@ def test_single_shot_vs_agent_custom_runtime_and_advisory_drafts(tmp_path: Path)
     assert verdict.investigation_trace[1].tool_name == "submit_verdict"
 
     fid = verdict.finding_id
-    advisory_file = out_agent / "advisories" / f"{fid}.md"
+    run_dir_ag = out_agent / rep_ag.run_id
+    advisory_file = run_dir_ag / "advisories" / f"{fid}.md"
     assert advisory_file.is_file()
     adv_text = advisory_file.read_text(encoding="utf-8")
     assert "app/custom_runtime.py" in adv_text
     assert "subprocess.run" in adv_text
 
-    md_text = (out_agent / "audit_report.md").read_text(encoding="utf-8")
-    html_text = (out_agent / "audit_report.html").read_text(encoding="utf-8")
+    md_text = (run_dir_ag / "audit_report.md").read_text(encoding="utf-8")
+    html_text = (run_dir_ag / "audit_report.html").read_text(encoding="utf-8")
     assert f"advisories/{fid}.md" in md_text
     assert f"advisories/{fid}.md" in html_text
     assert "read_symbol_definition" in md_text
     assert "read_symbol_definition" in html_text
-    AuditReport.model_validate_json((out_agent / "audit_report.json").read_text(encoding="utf-8"))
+    AuditReport.model_validate_json((run_dir_ag / "audit_report.json").read_text(encoding="utf-8"))
     assert compute_directory_fingerprint(repo) == before_fp
 
 

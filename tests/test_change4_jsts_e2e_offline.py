@@ -298,8 +298,9 @@ def test_jsts_auto_detect_agent_audit_security_sentinels_and_advisory(tmp_path: 
     assert report.findings[0].checker_id == "taint_flow_js_input"
     assert report.verdicts[0].status == "HIGH_CONFIDENCE"
     assert report.verdicts[0].verification_status == "PASSED"
-    assert (out_dir / "advisories" / f"{report.verdicts[0].finding_id}.md").is_file()
-    AuditReport.model_validate_json((out_dir / "audit_report.json").read_text(encoding="utf-8"))
+    run_dir = out_dir / report.run_id
+    assert (run_dir / "advisories" / f"{report.verdicts[0].finding_id}.md").is_file()
+    AuditReport.model_validate_json((run_dir / "audit_report.json").read_text(encoding="utf-8"))
 
     # Zero leakage across HTTP, SQLite, terminal, reports, advisory
     sentinels = (_TS_ENV_SENTINEL, _TS_SECRET_FILE_SENTINEL, _TS_LINK_SENTINEL, _TS_CFG_KEY)
