@@ -6,7 +6,7 @@
 
 In `yasa 0.2.30-inner-dev` (`PythonAnalyzer` / `taint_flow_python_input`), adding custom `entrypoints` with an empty `sources.TaintSource` list runs cleanly on a 5-module non-web subset of `dulwich` (`2,551 LOC`, `77` entrypoints, `100` matched sinks): `/dulwich/bundle_uri.fetch_bundle_uri` completes in `166ms`, and the entire scan finishes in **`9s540ms`** YASA engine total time (`Execution completed, cost: 9,685ms`; wrapper `stage_timings_ms`: `INIT: 164ms` + `SCAN: 10,262ms` = **`10,426ms` / `10.4s`**).
 
-However, once a matching parameter-level `sources.TaintSource` (`path` + `scopeFile` + `scopeFunc`) is added for `fetch_bundle_uri` (`"path": "uri"`), `symbolInterpret` hangs immediately at entrypoint `5/77` until killed by the 120s external timeout (`~118.2s` stalled on `fetch_bundle_uri`, wrapper `SCAN` elapsed `121,009ms`). Previously noted hangs on `dulwich/merge_drivers.py::merge`, `dulwich/hooks.py::execute`, and `dulwich/filters.py::smudge` need local re-verification before final submission because their triggering hang logs were not retained in the saved run artifacts.
+However, once a matching parameter-level `sources.TaintSource` (`path` + `scopeFile` + `scopeFunc`) is added for `fetch_bundle_uri` (`"path": "uri"`), `symbolInterpret` hangs immediately at entrypoint `5/77` (full rule set, `~118.2s` before 120s kill) and `5/63` (minimal reduced rule set, GNU `timeout 20` exit code **`124`**, both with and without `YASA_EP_MEM_LIMIT_DELTA_MB=512`). A 5-line synthetic `repro_min.py` with the same `TaintSource` and `urllib3.PoolManager.request` sink completes in **`1.2–1.4s` (`exit=0`, `Findings: 2`)**, proving this hang is specific to `dulwich`'s call graph / code rather than a universal `TaintSource` failure.
 
 ## Environment
 
@@ -16,8 +16,7 @@ However, once a matching parameter-level `sources.TaintSource` (`path` + `scopeF
 - **OS**: Linux / WSL2 (Ubuntu 24.04 x86_64)
 - **Memory Parameter**: `YASA_EP_MEM_LIMIT_DELTA_MB=512`
 - **Timeout**: `120s` external timeout
-- **Target Repo**: `https://github.com/jelmer/dulwich` at commit **`<DULWICH_COMMIT_SHA>`**
-  *(Verification note: the local `dulwich` checkout was not accessible when preparing this draft; record the exact SHA locally with `git -C /tmp/repro_dulwich rev-parse HEAD` before submitting.)*
+- **Target Repo**: `https://github.com/jelmer/dulwich` at commit **`4b0d4308e9af30b10566768080b08ec366a19e1c`**
 
 ## Target Modules (5-File Repro Set)
 
@@ -35,14 +34,12 @@ Baseline timings come from the completed 5-module custom-entrypoint run with `so
 
 | Entrypoint | Baseline (`TaintSource: []`) | With Matching `TaintSource` | Notes |
 |---|---|---|---|
-| `/dulwich/bundle_uri.fetch_bundle_uri` | `166ms`, `used: 13.8MB`, `growth: 0.9MB` (slot `5/77`) | **HANG `~118.2s`** until 120s timeout kill (`SCAN: 121,009ms`, slot `5/77`) | Verified: `121,009 − (1,533 + 1,096 + 196) = 118,184ms` |
-| `/dulwich/merge_drivers.merge` | `3ms` (slot `7/77`), `62ms` (slot `8/77`); auto-discovered: `2ms` (`67/77`), `70ms` (`68/77`) | `<to verify: hang duration on triggering rule>` | Triggering hang log not stored in retained artifacts |
-| `/dulwich/hooks.execute` | `7ms`, `23ms`, `29ms`, `23ms`, `23ms` (slots `9–13/77`); auto-discovered: `25ms` (`49/77`), `30ms` (`56/77`), `27ms` (`58/77`), `35ms` (`60/77`) | `<to verify: hang duration on triggering rule>` | Triggering hang log not stored in retained artifacts |
-| `/dulwich/filters.smudge` | `4ms`, `10ms`, `267ms` (slots `17–19/77`); auto-discovered: `3ms` (`23/77`), `8ms` (`27/77`), `282ms` (`31/77`) | `<to verify: hang duration on triggering rule>` | Triggering hang log not stored in retained artifacts |
+| `/dulwich/bundle_uri.fetch_bundle_uri` | `166ms` (`77`-ep full rule) / **`8s522ms` total** (`63`-ep minimal rule, `exit=0`) | **HANG** — `~118.2s` at `5/77` (full rule, 120s kill); **`exit=124`** at `5/63` (minimal rule, GNU `timeout 20`, with **and** without `YASA_EP_MEM_LIMIT_DELTA_MB=512`) | Verified directly against `dulwich@4b0d4308e9af30b10566768080b08ec366a19e1c` |
+| Synthetic `repro_min.py::fetch_bundle_uri` | N/A | **No hang** — `1s417ms` (`mem=512`) / `1s184ms` (no mem env), `exit=0`, `Findings: 2` | Confirms call-graph / code-structure sensitivity |
 
 ## Minimal Rule Config Comparison
 
-> **Note**: The original temporary rule file (`/tmp/yasa_dulwich_rules.json`) used during the probe was not persisted in the run artifacts (the baseline run matched `100` sinks and `15` custom entrypoints). The minimal snippet below isolates the `fetch_bundle_uri` diff — confirm locally that this reduced config reproduces the hang before submitting.
+> **Verified**: The minimal reduced JSON rule config below **directly reproduces the hang** on `dulwich@4b0d4308e9af30b10566768080b08ec366a19e1c` (`63` entrypoints: baseline finishes in `8s522ms` with `exit=0`; adding `TaintSource` for `uri` hangs on `5/63 /dulwich/bundle_uri.fetch_bundle_uri` with GNU `timeout 20` `exit=124`, both with and without `YASA_EP_MEM_LIMIT_DELTA_MB=512`).
 
 ### Baseline Rule (`sources.TaintSource: []`)
 
@@ -149,7 +146,13 @@ def fetch_bundle_uri(uri: str) -> bytes:
     return resp.data
 ```
 
-- **Synthetic repro result**: `<to verify locally: record whether this hangs (universal to TaintSource) or completes cleanly (specific to dulwich's call graph), along with elapsed time and exit code>`
+- **Verified synthetic repro result (`dulwich`-free control)**: Does **NOT** hang — completes cleanly with `exit=0`, `Findings: 2`, in **`1s417ms`** (`YASA_EP_MEM_LIMIT_DELTA_MB=512`) and **`1s184ms`** (without `YASA_EP_MEM_LIMIT_DELTA_MB`). This indicates the hang requires `dulwich`'s call graph / code structure rather than occurring on every `TaintSource`.
+
+### Verified Reduced-Rule 5-Module Output (`timeout 20`)
+
+- **Baseline (`TaintSource: []`)**: `exit=0`, `63/63` entrypoints completed, `Total time: 8s522ms`, `Findings: 0`.
+- **With `TaintSource` on `uri` (`YASA_EP_MEM_LIMIT_DELTA_MB=512`)**: hangs at `5/63: /dulwich/bundle_uri.fetch_bundle_uri` → GNU `timeout 20` `exit=124`.
+- **With `TaintSource` on `uri` (no `YASA_EP_MEM_LIMIT_DELTA_MB`)**: hangs at `5/63: /dulwich/bundle_uri.fetch_bundle_uri` → GNU `timeout 20` `exit=124`.
 
 ## Expected Behavior
 
@@ -159,12 +162,11 @@ Tainting a function parameter via `sources.TaintSource` on a custom Python libra
 
 ## Pre-Submission Human Checklist *(remove before posting publicly)*
 
-- [ ] Replace `<DULWICH_COMMIT_SHA>` with the exact commit SHA from your local `dulwich` clone (`git rev-parse HEAD`).
-- [ ] Verify the minimal `fetch_bundle_uri` rule JSON reproduces the hang locally (since the original `/tmp/yasa_dulwich_rules.json` was not persisted).
-- [ ] Re-test and record exact triggering hang durations for `dulwich/merge_drivers.py::merge`, `dulwich/hooks.py::execute`, and `dulwich/filters.py::smudge` — or remove any that do not reproduce.
-- [ ] Run the synthetic `repro_min.py` reproducer and record whether the hang is universal to `TaintSource` or specific to `dulwich`'s call graph.
-- [ ] Re-test on the latest `antgroup/YASA-Engine` release and update version/commit if still reproducible.
-- [ ] Verify whether `YASA_EP_MEM_LIMIT_DELTA_MB=512` affects reproduction (test both with and without the env var).
-- [ ] Confirm exit code `124` from GNU `timeout 120` in your local reproduction log.
-- [ ] Search existing `antgroup/YASA-Engine` GitHub Issues for duplicates (e.g., `TaintSource`, `taint_flow_python_input`, `scopeFunc`, hang).
+- [x] `dulwich` commit SHA pinned: `4b0d4308e9af30b10566768080b08ec366a19e1c`.
+- [x] Minimal reduced `fetch_bundle_uri` rule JSON verified to reproduce the hang (`exit=124` at `5/63`).
+- [x] Unverified sibling claims removed (report focuses strictly on the reproduced `fetch_bundle_uri` hang).
+- [x] Synthetic `repro_min.py` control run verified (`exit=0`, `1.2–1.4s`, `Findings: 2`).
+- [x] Verified reproduction both with and without `YASA_EP_MEM_LIMIT_DELTA_MB=512`.
+- [x] Confirmed GNU `timeout` exit code **`124`**.
+- [ ] Check whether a newer `antgroup/YASA-Engine` release exists beyond `0.2.30-inner-dev (build 20260717, commit 68ee3cea)` and search existing GitHub Issues for duplicates.
 - [ ] Remove this checklist section and confirm no private paths, usernames, or tokens remain before posting.
