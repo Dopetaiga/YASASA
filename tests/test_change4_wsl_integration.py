@@ -243,7 +243,7 @@ def test_real_wsl_yasa_jsts_sharded_agent_audit_zero_uast4py(
     assert code == 0
     assert report is not None
     assert report.run_status == "COMPLETED"
-    assert report.schema_version == "1.1"
+    assert report.schema_version == "1.2"
     assert len(report.findings) >= 1
     assert all(f.checker_id == "taint_flow_js_input" for f in report.findings)
 

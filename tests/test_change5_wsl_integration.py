@@ -243,6 +243,7 @@ def test_real_wsl_yasa_jsts_bounded_evolution_agent_structured_patch_gate(
             {
                 "case_id": cid,
                 "split": split,
+                "language": "typescript",
                 "cwe_tag": "CWE-78:CommandInjection",
                 "source_kind": "local_dir",
                 "pre_patch_ref": f"ds/{cid}/pre",
