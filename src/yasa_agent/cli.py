@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import sys
-from collections.abc import Sequence
+import time
+from collections.abc import Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, TextIO
 
 import httpx
 import typer
@@ -33,6 +35,27 @@ from .eval.reporting import write_eval_reports, write_evolution_reports
 from .gateway import TieredModelGateway
 from .languages import resolve_language_profile
 from .models import AuditReport, RunStatus
+from .outcomes import (
+    REPORT_MAX_BYTES,
+    FeedbackAlreadyExistsError,
+    FeedbackRecord,
+    HelpfulDecision,
+    NoActionReason,
+    OutcomeConflictError,
+    OutcomeInvalidFeedbackError,
+    OutcomeInvalidReportError,
+    OutcomePathError,
+    OutcomeSizeLimitError,
+    OutcomeSpecialFileError,
+    OutcomeStats,
+    OutcomeStatsIncompleteError,
+    OutcomeValidationError,
+    ReportKind,
+    format_outcome_stats,
+    load_feedback_target,
+    save_feedback,
+    summarize_outcomes,
+)
 from .pipeline import AuditPipeline
 from .report import (
     DisclosureConfigError,
@@ -51,6 +74,22 @@ app = typer.Typer(
     add_completion=False,
     no_args_is_help=True,
 )
+
+
+def _elapsed_ms_since(started_at: float) -> int:
+    return max(0, int(round((time.monotonic() - started_at) * 1000)))
+
+
+def _append_oversized_notice(summary_lines: list[str], json_path: Path) -> None:
+    try:
+        size = json_path.stat().st_size
+    except OSError:
+        return
+    if size > REPORT_MAX_BYTES:
+        summary_lines.append(
+            f"Note: {json_path.name} exceeds 16 MiB ({REPORT_MAX_BYTES} bytes) and will not "
+            "participate in local feedback or stats."
+        )
 
 
 def default_asset_base_dir() -> Path:
@@ -207,6 +246,7 @@ def execute_audit(
     yasa_version_override: str | None = None,
 ) -> tuple[int, list[str], AuditReport | None]:
     """Run full audit pipeline and render JSON/Markdown/HTML reports."""
+    started_at = time.monotonic()
     try:
         settings = load_config(config_path, cli=cli_overrides)
     except (ValueError, ValidationError, OSError) as exc:
@@ -267,7 +307,6 @@ def execute_audit(
     skipped_count = sum(1 for v in report.verdicts if v.status == "BUDGET_SKIPPED")
     err_count = sum(1 for v in report.verdicts if v.status == "LLM_ERROR")
     total_tokens = sum(report.telemetry.tokens_by_tier.values())
-    total_ms = sum(report.telemetry.stage_timings_ms.values())
 
     summary_lines = [
         f"YASA-Agent v{__version__} | run_id={report.run_id} | status={report.run_status}",
@@ -276,7 +315,7 @@ def execute_audit(
         f"BUDGET_SKIPPED={skipped_count} | LLM_ERROR={err_count}",
         f"ParseFailures={len(report.scan_diagnostics.parse_failures)} | "
         f"Tokens={total_tokens} ({report.telemetry.usage_status}) | "
-        f"CacheHits={report.telemetry.cache_hits} | ElapsedMs={total_ms}",
+        f"CacheHits={report.telemetry.cache_hits}",
     ]
 
     try:
@@ -286,6 +325,7 @@ def execute_audit(
             target_dir=target_path,
             extra_secrets=secrets,
             emit_advisories=emit_advisories,
+            elapsed_ms_fn=lambda: _elapsed_ms_since(started_at),
         )
     except ReportWriteError as exc:
         err_lines = [
@@ -294,11 +334,13 @@ def execute_audit(
         ]
         return 5, [scrub_terminal_text(line, settings) for line in err_lines], report
 
+    elapsed_ms = _elapsed_ms_since(started_at)
     adv_suffix = f" advisories={len(rendered.advisory_paths)}" if emit_advisories else ""
     summary_lines.append(
         f"Reports: json={rendered.json_path} md={rendered.markdown_path} "
-        f"html={rendered.html_path}{adv_suffix}"
+        f"html={rendered.html_path}{adv_suffix} | ElapsedMs={elapsed_ms}"
     )
+    _append_oversized_notice(summary_lines, rendered.json_path)
     code = exit_code_for_status(report.run_status)
     return code, [scrub_terminal_text(line, settings) for line in summary_lines], report
 
@@ -371,7 +413,12 @@ def doctor(
 def audit(
     target_path: Annotated[Path, typer.Argument(help="待审计的本地 Python / JS / TS 仓库目录")],
     output: Annotated[
-        Path, typer.Option("--output", "-o", help="报告输出目录（必须位于目标仓库之外）")
+        Path,
+        typer.Option(
+            "--output",
+            "-o",
+            help="报告输出根目录（按 run_id 建子目录，必须位于目标仓库之外）",
+        ),
     ] = Path("yasa-audit-report"),
     config: Annotated[Path | None, typer.Option("--config", "-c", help="YAML 配置文件路径")] = None,
     rule: Annotated[
@@ -549,6 +596,7 @@ def execute_eval(
     git_bin: str | None = None,
 ) -> tuple[int, list[str], EvalReport | None]:
     """Run CVE-pair benchmark evaluation and export eval_report.{json,md,html}."""
+    started_at = time.monotonic()
     try:
         exp_settings = load_experiment_config(config_path, cli=cli_overrides)
     except (ValueError, ValidationError, OSError) as exc:
@@ -600,7 +648,12 @@ def execute_eval(
         )
 
     try:
-        rendered = write_eval_reports(report, output_dir, extra_secrets=secrets)
+        rendered = write_eval_reports(
+            report,
+            output_dir,
+            extra_secrets=secrets,
+            elapsed_ms_fn=lambda: _elapsed_ms_since(started_at),
+        )
     except ReportWriteError as exc:
         err_lines = [
             *summary_lines,
@@ -608,9 +661,12 @@ def execute_eval(
         ]
         return 5, [scrub_terminal_text(line, exp_settings.audit) for line in err_lines], report
 
+    elapsed_ms = _elapsed_ms_since(started_at)
     summary_lines.append(
-        f"Reports: json={rendered.json_path} md={rendered.markdown_path} html={rendered.html_path}"
+        f"Reports: json={rendered.json_path} md={rendered.markdown_path} "
+        f"html={rendered.html_path} | ElapsedMs={elapsed_ms}"
     )
+    _append_oversized_notice(summary_lines, rendered.json_path)
     code = exit_code_for_status(report.run_status)
     return code, [scrub_terminal_text(line, exp_settings.audit) for line in summary_lines], report
 
@@ -634,6 +690,7 @@ def execute_evolve(
     patch_proposer: PatchProposerFn | None = None,
 ) -> tuple[int, list[str], EvolutionRunReport | None]:
     """Run controlled RSI evolution loop and export evolution_report + leads + round ledgers."""
+    started_at = time.monotonic()
     try:
         exp_settings = load_experiment_config(config_path, cli=cli_overrides)
     except (ValueError, ValidationError, OSError) as exc:
@@ -681,7 +738,12 @@ def execute_evolve(
     ]
 
     try:
-        rendered = write_evolution_reports(report, output_dir, extra_secrets=secrets)
+        rendered = write_evolution_reports(
+            report,
+            output_dir,
+            extra_secrets=secrets,
+            elapsed_ms_fn=lambda: _elapsed_ms_since(started_at),
+        )
     except ReportWriteError as exc:
         err_lines = [
             *summary_lines,
@@ -689,10 +751,12 @@ def execute_evolve(
         ]
         return 5, [scrub_terminal_text(line, exp_settings.audit) for line in err_lines], report
 
+    elapsed_ms = _elapsed_ms_since(started_at)
     summary_lines.append(
         f"Reports: json={rendered.json_path} md={rendered.markdown_path} "
-        f"html={rendered.html_path} leads={rendered.leads_path}"
+        f"html={rendered.html_path} leads={rendered.leads_path} | ElapsedMs={elapsed_ms}"
     )
+    _append_oversized_notice(summary_lines, rendered.json_path)
     code = exit_code_for_status(report.run_status)
     return code, [scrub_terminal_text(line, exp_settings.audit) for line in summary_lines], report
 
@@ -923,4 +987,441 @@ def package_disclosure(
             or line.startswith("INTERNAL_ERROR")
         )
         typer.echo(line, err=is_err)
+    raise typer.Exit(code=code)
+
+
+class _FeedbackAbortedError(Exception):
+    """Raised when interactive input ends or is interrupted before saving."""
+
+
+def _outcome_error_message(exc: OutcomeValidationError) -> str:
+    if isinstance(exc, OutcomeSizeLimitError):
+        return "INVALID_TARGET: report or feedback exceeds size limit."
+    if isinstance(exc, OutcomeConflictError):
+        return "INVALID_TARGET: multiple top-level reports found in run directory."
+    if isinstance(exc, (OutcomeSpecialFileError, OutcomePathError)):
+        return "INVALID_TARGET: invalid directory, symlink, or special file."
+    if isinstance(exc, OutcomeInvalidFeedbackError):
+        return "INVALID_TARGET: existing feedback file is invalid."
+    if isinstance(exc, OutcomeInvalidReportError):
+        return "INVALID_TARGET: missing, unsupported, or invalid top-level report."
+    return "INVALID_TARGET: invalid run_id or target directory."
+
+
+def _parse_tri_state(raw: str) -> bool | None:
+    norm = raw.strip().lower()
+    if norm in {"yes", "y", "有帮助", "是", "1"}:
+        return True
+    if norm in {"no", "n", "无帮助", "否", "2"}:
+        return False
+    if norm in {"unknown", "u", "暂不确定", "3"}:
+        return None
+    raise ValueError("invalid tri-state choice")
+
+
+def _parse_decision(raw: str) -> HelpfulDecision:
+    norm = raw.strip().lower()
+    if norm in {"acted", "yes", "y", "是", "1"}:
+        return "acted"
+    if norm in {"no_action", "no", "n", "否", "2"}:
+        return "no_action"
+    if norm in {"pending", "p", "待定", "3"}:
+        return "pending"
+    raise ValueError("invalid decision choice")
+
+
+def _parse_reason(raw: str) -> NoActionReason:
+    norm = raw.strip().lower()
+    mapping: dict[str, NoActionReason] = {
+        "duplicate": "duplicate",
+        "重复": "duplicate",
+        "1": "duplicate",
+        "not_applicable": "not_applicable",
+        "不适用": "not_applicable",
+        "2": "not_applicable",
+        "unclear": "unclear",
+        "不明确": "unclear",
+        "3": "unclear",
+        "other": "other",
+        "其他": "other",
+        "4": "other",
+    }
+    if norm not in mapping:
+        raise ValueError("invalid reason choice")
+    return mapping[norm]
+
+
+def _parse_review_seconds(raw: int | str) -> int:
+    if isinstance(raw, bool):
+        raise ValueError("invalid review_seconds")
+    if isinstance(raw, int):
+        if raw < 0:
+            raise ValueError("invalid review_seconds")
+        return raw
+    stripped = raw.strip()
+    if not (stripped and stripped.isascii() and stripped.isdecimal()):
+        raise ValueError("invalid review_seconds")
+    return int(stripped, 10)
+
+
+def _read_prompt_line(prompt: str, stdin: TextIO, stdout: TextIO) -> str:
+    stdout.write(prompt)
+    stdout.flush()
+    try:
+        line = stdin.readline()
+    except (EOFError, KeyboardInterrupt):
+        raise _FeedbackAbortedError from None
+    if line == "":
+        raise _FeedbackAbortedError
+    return line.rstrip("\r\n")
+
+
+def _prompt_with_parser(
+    prompt: str,
+    parser,
+    stdin: TextIO,
+    stdout: TextIO,
+    *,
+    allow_empty: bool = False,
+    default: object = None,
+):
+    while True:
+        raw = _read_prompt_line(prompt, stdin, stdout)
+        if allow_empty and raw.strip() == "":
+            return default
+        try:
+            return parser(raw)
+        except ValueError:
+            stdout.write("Invalid choice, please try again.\n")
+            stdout.flush()
+
+
+def _format_tri_state(value: bool | None) -> str:
+    if value is True:
+        return "yes"
+    if value is False:
+        return "no"
+    return "unknown"
+
+
+def _collect_interactive_feedback(
+    run_id: str,
+    report_kind: ReportKind,
+    report_version: str,
+    existing: FeedbackRecord | None,
+    stdin: TextIO,
+    stdout: TextIO,
+) -> tuple[FeedbackRecord | None, bool]:
+    stdout.write(f"Report type: {report_kind} (schema {report_version})\n")
+    stdout.flush()
+    if existing is None:
+        helpful = _prompt_with_parser(
+            "Was this report helpful? [yes / no / unknown]: ",
+            _parse_tri_state,
+            stdin,
+            stdout,
+        )
+        decision = _prompt_with_parser(
+            "Did this lead to engineering action? [acted (yes) / no_action (no) / pending]: ",
+            _parse_decision,
+            stdin,
+            stdout,
+        )
+        reason: NoActionReason | None = None
+        if decision == "no_action":
+            reason = _prompt_with_parser(
+                "Reason for no_action [duplicate / not_applicable / unclear / other]: ",
+                _parse_reason,
+                stdin,
+                stdout,
+            )
+        review_seconds = _prompt_with_parser(
+            "Review duration in seconds (optional, press Enter to skip): ",
+            _parse_review_seconds,
+            stdin,
+            stdout,
+            allow_empty=True,
+            default=None,
+        )
+        return (
+            FeedbackRecord(
+                schema_version="1.0",
+                run_id=run_id,
+                helpful=helpful,
+                decision=decision,
+                review_seconds=review_seconds,
+                external_feedback=None,
+                reason=reason,
+            ),
+            False,
+        )
+
+    stdout.write(
+        "Existing feedback: "
+        f"helpful={_format_tri_state(existing.helpful)}, "
+        f"decision={existing.decision}, "
+        f"reason={existing.reason or 'null'}, "
+        f"review_seconds="
+        f"{existing.review_seconds if existing.review_seconds is not None else 'null'}, "
+        f"external_feedback={_format_tri_state(existing.external_feedback)}\n"
+    )
+    stdout.flush()
+    helpful_keep = _format_tri_state(existing.helpful)
+    helpful = _prompt_with_parser(
+        f"Was this report helpful? [yes / no / unknown] (Enter to keep {helpful_keep}): ",
+        _parse_tri_state,
+        stdin,
+        stdout,
+        allow_empty=True,
+        default=existing.helpful,
+    )
+    decision = _prompt_with_parser(
+        f"Engineering action? [acted / no_action / pending] (Enter to keep {existing.decision}): ",
+        _parse_decision,
+        stdin,
+        stdout,
+        allow_empty=True,
+        default=existing.decision,
+    )
+    reason = None
+    if decision == "no_action":
+        if existing.reason is not None:
+            reason = _prompt_with_parser(
+                "Reason for no_action [duplicate / not_applicable / unclear / other] "
+                f"(Enter to keep {existing.reason}): ",
+                _parse_reason,
+                stdin,
+                stdout,
+                allow_empty=True,
+                default=existing.reason,
+            )
+        else:
+            reason = _prompt_with_parser(
+                "Reason for no_action [duplicate / not_applicable / unclear / other]: ",
+                _parse_reason,
+                stdin,
+                stdout,
+            )
+    current_secs = existing.review_seconds if existing.review_seconds is not None else "skip"
+    review_seconds = _prompt_with_parser(
+        f"Review duration in seconds (Enter to keep {current_secs}): ",
+        _parse_review_seconds,
+        stdin,
+        stdout,
+        allow_empty=True,
+        default=existing.review_seconds,
+    )
+    ext_keep = _format_tri_state(existing.external_feedback)
+    external_feedback = _prompt_with_parser(
+        f"External feedback received? [yes / no / unknown] (Enter to keep {ext_keep}): ",
+        _parse_tri_state,
+        stdin,
+        stdout,
+        allow_empty=True,
+        default=existing.external_feedback,
+    )
+    confirm = _read_prompt_line("Save updated feedback? [y/N]: ", stdin, stdout).strip().lower()
+    if confirm not in {"y", "yes", "是"}:
+        return None, True
+    return (
+        FeedbackRecord(
+            schema_version="1.0",
+            run_id=run_id,
+            helpful=helpful,
+            decision=decision,
+            review_seconds=review_seconds,
+            external_feedback=external_feedback,
+            reason=reason,
+        ),
+        True,
+    )
+
+
+def execute_feedback(
+    run_id: str,
+    *,
+    root: Path = Path("eval_runs"),
+    helpful: str | None = None,
+    decision: str | None = None,
+    reason: str | None = None,
+    review_seconds: int | str | None = None,
+    external_feedback: str | None = None,
+    update: bool = False,
+    is_tty: bool | None = None,
+    stdin: TextIO | None = None,
+    stdout: TextIO | None = None,
+    enabled_versions: Mapping[ReportKind, AbstractSet[str]] | None = None,
+) -> tuple[int, list[str], FeedbackRecord | None]:
+    """Validate target run and persist user feedback via atomic create or explicit update."""
+    has_answers = any(
+        value is not None
+        for value in (helpful, decision, reason, review_seconds, external_feedback)
+    )
+
+    try:
+        target = load_feedback_target(root, run_id, enabled_versions=enabled_versions)
+    except OutcomeValidationError as exc:
+        return 2, [_outcome_error_message(exc)], None
+
+    if has_answers or update:
+        prev = target.existing_feedback
+        if update and prev is None:
+            return 2, ["MISSING_FEEDBACK: no existing feedback to update."], None
+        if not update and prev is not None:
+            return 2, ["FEEDBACK_EXISTS: feedback already exists; pass --update to modify."], None
+        if prev is None and (helpful is None or decision is None):
+            return (
+                2,
+                ["INVALID_ARGS: --helpful and --decision are required for initial feedback."],
+                None,
+            )
+        if not has_answers:
+            return 2, ["INVALID_ARGS: --update requires at least one feedback field."], None
+
+        # Script options use the documented tokens. Interactive shortcuts are for prompts only.
+        answers = (
+            prev.model_dump()
+            if prev
+            else {
+                "schema_version": "1.0",
+                "run_id": run_id,
+                "review_seconds": None,
+                "external_feedback": None,
+                "reason": None,
+            }
+        )
+        tri_state = {"yes": True, "no": False, "unknown": None}
+        try:
+            if helpful is not None:
+                answers["helpful"] = tri_state[helpful]
+            if external_feedback is not None:
+                answers["external_feedback"] = tri_state[external_feedback]
+            if review_seconds is not None:
+                answers["review_seconds"] = _parse_review_seconds(review_seconds)
+            if decision is not None:
+                answers["decision"] = decision
+                if decision != "no_action":
+                    answers["reason"] = None
+            if reason is not None:
+                answers["reason"] = reason
+            if answers["decision"] == "no_action" and answers["reason"] is None:
+                return 2, ["INVALID_ARGS: --reason is required when --decision is no_action."], None
+            record = FeedbackRecord.model_validate(answers)
+        except (KeyError, ValueError):
+            return 2, ["INVALID_ARGS: invalid feedback option value."], None
+        update_flag = update
+    else:
+        in_stream = stdin if stdin is not None else sys.stdin
+        out_stream = stdout if stdout is not None else sys.stdout
+        interactive = (
+            is_tty if is_tty is not None else bool(getattr(in_stream, "isatty", lambda: False)())
+        )
+        if not interactive:
+            return 2, ["NON_INTERACTIVE: interactive terminal or script options required."], None
+        try:
+            maybe_record, update_flag = _collect_interactive_feedback(
+                run_id,
+                target.report.kind,
+                target.report.schema_version,
+                target.existing_feedback,
+                in_stream,
+                out_stream,
+            )
+        except _FeedbackAbortedError:
+            return 2, ["ABORTED: feedback input interrupted; no file modified."], None
+        if maybe_record is None:
+            return 0, ["CANCELLED: existing feedback unchanged."], None
+        record = maybe_record
+
+    try:
+        saved = save_feedback(
+            root,
+            run_id,
+            record,
+            update=update_flag,
+            enabled_versions=enabled_versions,
+        )
+    except FeedbackAlreadyExistsError:
+        return 2, ["FEEDBACK_EXISTS: feedback already exists; pass --update to modify."], None
+    except OutcomeValidationError as exc:
+        return 2, [_outcome_error_message(exc)], None
+    except ReportWriteError as exc:
+        return 5, [f"WRITE_ERROR: {exc}"], None
+
+    return 0, [f"Saved feedback ({target.report.kind})."], saved
+
+
+@app.command()
+def feedback(
+    run_id: Annotated[str, typer.Argument(help="16 位十六进制运行编号")],
+    root: Annotated[
+        Path, typer.Option("--root", help="报告根目录（默认当前目录 eval_runs/）")
+    ] = Path("eval_runs"),
+    helpful: Annotated[
+        str | None, typer.Option("--helpful", help="是否有帮助：yes | no | unknown")
+    ] = None,
+    decision: Annotated[
+        str | None, typer.Option("--decision", help="后续行动：pending | acted | no_action")
+    ] = None,
+    reason: Annotated[
+        str | None,
+        typer.Option(
+            "--reason",
+            help="未行动原因（仅 no_action）：duplicate | not_applicable | unclear | other",
+        ),
+    ] = None,
+    review_seconds: Annotated[
+        str | None, typer.Option("--review-seconds", help="人工阅读耗时（非负整数秒）")
+    ] = None,
+    external_feedback: Annotated[
+        str | None, typer.Option("--external-feedback", help="外部反馈：yes | no | unknown")
+    ] = None,
+    update: Annotated[bool, typer.Option("--update", help="显式更新已有反馈")] = False,
+) -> None:
+    """事后独立为指定运行记录或更新本地 feedback.json（不自动创建、不改原报告）。"""
+    code, lines, _ = execute_feedback(
+        run_id,
+        root=root,
+        helpful=helpful,
+        decision=decision,
+        reason=reason,
+        review_seconds=review_seconds,
+        external_feedback=external_feedback,
+        update=update,
+    )
+    for line in lines:
+        typer.echo(line, err=(code != 0))
+    raise typer.Exit(code=code)
+
+
+def execute_stats(
+    root: Path,
+    *,
+    enabled_versions: Mapping[ReportKind, AbstractSet[str]] | None = None,
+) -> tuple[int, list[str], OutcomeStats | None]:
+    """Read-only offline summary across direct <run_id>/ subdirectories of root."""
+    try:
+        stats_obj = summarize_outcomes(root, enabled_versions=enabled_versions)
+    except OutcomeStatsIncompleteError:
+        return (
+            2,
+            [
+                "STATS_INCOMPLETE: unable to traverse root directory completely "
+                "or candidate limit exceeded."
+            ],
+            None,
+        )
+    text = format_outcome_stats(stats_obj)
+    code = 2 if stats_obj.total_anomalies > 0 else 0
+    return code, text.splitlines(), stats_obj
+
+
+@app.command()
+def stats(
+    root: Annotated[Path, typer.Argument(help="包含各 <run_id>/ 运行子目录的报告根目录")],
+) -> None:
+    """离线只读汇总本地运行报告与人工反馈（仅向标准输出打印文本摘要）。"""
+    code, lines, stats_obj = execute_stats(root)
+    for line in lines:
+        typer.echo(line, err=(stats_obj is None))
     raise typer.Exit(code=code)

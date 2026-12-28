@@ -406,24 +406,39 @@ def test_reject_conflicts(tmp_path: Path, kind: str) -> None:
         run_dir.symlink_to(tmp_path, target_is_directory=True)
     elif kind == "occupied":
         run_dir.write_text("occupied")
-    else:
+    elif kind == "directory":
         run_dir.mkdir()
-        path = run_dir / "eval_report.html"
-        if kind == "directory":
-            path.mkdir()
-        else:
-            path.symlink_to(original if kind == "link" else tmp_path / "missing")
+        (run_dir / "prior.txt").write_text("unchanged")
+    elif kind == "link":
+        run_dir.symlink_to(original)
+    else:
+        run_dir.symlink_to(tmp_path / "missing")
     with pytest.raises(ReportWriteError, match="PARTIAL") as exc:
         write_eval_reports(report, tmp_path)
     assert "private-path" not in str(exc.value)
     assert original.read_text() == "unchanged"
     assert not (run_dir / "eval_report.json").exists()
+    if kind == "directory":
+        assert (run_dir / "prior.txt").read_text() == "unchanged"
+    elif kind == "occupied":
+        assert run_dir.read_text() == "occupied"
 
 
 @pytest.mark.parametrize(
-    "name", ["evolution_report.md", "yasa_engine_leads.md", "round.json", "candidate.diff"]
+    "name",
+    [
+        "evolution_report.md",
+        "evolution_report.html",
+        "yasa_engine_leads.md",
+        "round.json",
+        "candidate.diff",
+    ],
 )
 def test_partial_visibility(tmp_path: Path, monkeypatch, name: str) -> None:
+    prior = tmp_path / "0123456789abcdef"
+    prior.mkdir()
+    (prior / "evolution_report.json").write_text("prior", encoding="utf-8")
+
     report = example_evolution()
     report.run_status = report.stop_reason = "ABORTED_ERROR"
     replace = os.replace
@@ -437,14 +452,14 @@ def test_partial_visibility(tmp_path: Path, monkeypatch, name: str) -> None:
     with pytest.raises(ReportWriteError, match="ABORTED_ERROR") as exc:
         write_evolution_reports(report, tmp_path)
     error = str(exc.value)
-    assert name in error and "evolution_report.json" in error and "secret-diagnostic" not in error
-    root = tmp_path / report.run_id
     assert (
-        EvolutionRunReport.model_validate_json((root / "evolution_report.json").read_bytes())
-        == report
+        name in error and "evolution_report.json" not in error and "secret-diagnostic" not in error
     )
+    root = tmp_path / report.run_id
+    assert not (root / "evolution_report.json").exists()
     assert not list(root.rglob(name))
     assert not list(root.rglob("tmp*"))
+    assert (prior / "evolution_report.json").read_text(encoding="utf-8") == "prior"
 
 
 def test_staging_failure(tmp_path: Path, monkeypatch) -> None:

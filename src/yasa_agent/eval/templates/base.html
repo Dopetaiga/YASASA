@@ -78,7 +78,7 @@
 <header>
   <strong>{{ report.run_status }} · {{ report.run_id }}</strong>
   <h1>{{ title }}</h1>
-  <p>{{ report.dataset_name or "数据集未知" }} · {{ report.created_at.isoformat() }} · 报告版本 {{ report.schema_version }}</p>
+  <p>{{ report.dataset_name or "数据集未知" }} · {{ report.created_at.isoformat() }} · 报告版本 {{ report.schema_version }}{% if show_elapsed and report.elapsed_ms is defined %} · 耗时 {{ report.elapsed_ms }} ms{% endif %}</p>
   <p>Token {{ report.total_tokens }}（{{ report.usage_status }}） · LLM 调用 {{ report.total_llm_calls }}
     · 缓存命中 {{ report.cache_hits }} · 未命中 {{ report.cache_misses }}</p>
   {% block status %}{% endblock %}

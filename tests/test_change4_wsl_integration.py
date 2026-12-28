@@ -250,8 +250,9 @@ def test_real_wsl_yasa_jsts_sharded_agent_audit_zero_uast4py(
     high = [v for v in report.verdicts if v.status == "HIGH_CONFIDENCE"]
     assert len(high) >= 1
     assert high[0].verification_status == "PASSED"
-    assert (out_dir / "advisories" / f"{high[0].finding_id}.md").is_file()
-    AuditReport.model_validate_json((out_dir / "audit_report.json").read_text(encoding="utf-8"))
+    run_dir = out_dir / report.run_id
+    assert (run_dir / "advisories" / f"{high[0].finding_id}.md").is_file()
+    AuditReport.model_validate_json((run_dir / "audit_report.json").read_text(encoding="utf-8"))
 
     for secret in (_WSL_TS_ENV_SENTINEL, _WSL_TS_SEC_SENTINEL):
         for blob in (

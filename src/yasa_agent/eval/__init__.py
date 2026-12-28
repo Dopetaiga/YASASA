@@ -1,8 +1,12 @@
 """Public experiment configuration and report contracts."""
 
-from .config import ExperimentSettings, load_experiment_config
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
 from .models import (
     AnyEvalReport,
+    AnyEvolutionReport,
     ArtifactPatch,
     BaselineKind,
     BaselineKindV1,
@@ -14,7 +18,9 @@ from .models import (
     CvePairCase,
     EvalReport,
     EvalReportV1,
+    EvalReportV12,
     EvolutionRunReport,
+    EvolutionRunReportV11,
     EvolutionStopReason,
     ExperimentRunStatus,
     FailureAttribution,
@@ -29,10 +35,26 @@ from .models import (
     export_eval_report_v1_json_schema,
     export_evolution_report_json_schema,
     parse_eval_report_json,
+    parse_evolution_report_json,
 )
+
+if TYPE_CHECKING:
+    from .config import ExperimentSettings, load_experiment_config
+
+_CONFIG_EXPORTS = frozenset({"ExperimentSettings", "load_experiment_config"})
+
+
+def __getattr__(name: str) -> Any:
+    if name in _CONFIG_EXPORTS:
+        from . import config
+
+        return getattr(config, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 __all__ = [
     "AnyEvalReport",
+    "AnyEvolutionReport",
     "ArtifactPatch",
     "BaselineKind",
     "BaselineKindV1",
@@ -44,7 +66,9 @@ __all__ = [
     "CvePairCase",
     "EvalReport",
     "EvalReportV1",
+    "EvalReportV12",
     "EvolutionRunReport",
+    "EvolutionRunReportV11",
     "EvolutionStopReason",
     "ExperimentRunStatus",
     "ExperimentSettings",
@@ -61,4 +85,5 @@ __all__ = [
     "export_evolution_report_json_schema",
     "load_experiment_config",
     "parse_eval_report_json",
+    "parse_evolution_report_json",
 ]

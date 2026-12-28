@@ -192,7 +192,9 @@ def test_real_wsl_yasa_pure_python_lib_zero_findings_triggers_channel_b_reverse_
     assert report.findings[0].checker_id == "deterministic_sink_fallback"
     assert report.verdicts[0].status == "HIGH_CONFIDENCE"
     assert report.verdicts[0].verification_status == "PASSED"
-    assert (out_dir / "advisories" / f"{report.verdicts[0].finding_id}.md").is_file()
+    assert (
+        out_dir / report.run_id / "advisories" / f"{report.verdicts[0].finding_id}.md"
+    ).is_file()
     assert compute_directory_fingerprint(repo) == before_fp
 
 

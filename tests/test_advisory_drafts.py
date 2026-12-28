@@ -170,7 +170,7 @@ def test_advisory_drafts_strict_filtering_redaction_and_default_off(tmp_path: Pa
     out_default = tmp_path / "out_default"
     paths_def = write_reports(report, out_default)
     assert paths_def.advisory_paths == {}
-    assert not (out_default / "advisories").exists()
+    assert not (out_default / report.run_id / "advisories").exists()
 
     # Explicitly enabled: ONLY fid_ok emitted, redacted, linked in md & html!
     out_adv = tmp_path / "out_adv"
@@ -182,7 +182,7 @@ def test_advisory_drafts_strict_filtering_redaction_and_default_off(tmp_path: Pa
     )
     assert list(paths_adv.advisory_paths) == [fid_ok]
     draft_path = paths_adv.advisory_paths[fid_ok]
-    assert draft_path == out_adv / "advisories" / f"{fid_ok}.md"
+    assert draft_path == out_adv / report.run_id / "advisories" / f"{fid_ok}.md"
     draft_text = draft_path.read_text(encoding="utf-8")
     assert "sk-secret-999999999999" not in draft_text
     assert "no exploit payloads" in draft_text.lower()
@@ -233,7 +233,7 @@ def test_advisory_rejects_unsafe_finding_id_and_symlink_advisories_dir(tmp_path:
         write_reports(bad_report, tmp_path / "out_bad_id", emit_advisories=True)
     assert not (tmp_path / "escape.md").exists()
 
-    # Symlink advisories/ dir rejected
+    # Symlink run_dir rejected
     good_fid = compute_finding_id("a.py", "f", "a.py", 1, "CWE-78")
     good_report = _make_report(
         findings=[finding.model_copy(update={"finding_id": good_fid})],
@@ -243,7 +243,7 @@ def test_advisory_rejects_unsafe_finding_id_and_symlink_advisories_dir(tmp_path:
     out_sym.mkdir()
     outside = tmp_path / "outside"
     outside.mkdir()
-    (out_sym / "advisories").symlink_to(outside)
+    (out_sym / good_report.run_id).symlink_to(outside)
     with pytest.raises(ReportWriteError):
         write_reports(good_report, out_sym, emit_advisories=True)
     assert list(outside.iterdir()) == []

@@ -268,7 +268,7 @@ def test_sharded_timeout_triggers_channel_b_jsts_reverse_trace_and_advisory(
     assert report.verdicts[0].status == "HIGH_CONFIDENCE"
     assert report.verdicts[0].verification_status == "PASSED"
 
-    adv_path = out_dir / "advisories" / f"{report.verdicts[0].finding_id}.md"
+    adv_path = out_dir / report.run_id / "advisories" / f"{report.verdicts[0].finding_id}.md"
     assert adv_path.is_file()
     adv_text = adv_path.read_text(encoding="utf-8")
     assert "deterministic sink localization + bounded reverse-trace verification" in adv_text

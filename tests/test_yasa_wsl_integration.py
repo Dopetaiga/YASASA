@@ -188,9 +188,10 @@ def test_real_yasa_doctor_and_synthetic_fastapi_end_to_end(
     assert not (repo / "logs").exists()
     assert compute_directory_fingerprint(repo) == before
     # Reports valid & offline-readable
-    AuditReport.model_validate_json((out_dir / "audit_report.json").read_text(encoding="utf-8"))
-    html = (out_dir / "audit_report.html").read_text(encoding="utf-8")
-    md = (out_dir / "audit_report.md").read_text(encoding="utf-8")
+    run_dir = out_dir / report.run_id
+    AuditReport.model_validate_json((run_dir / "audit_report.json").read_text(encoding="utf-8"))
+    html = (run_dir / "audit_report.html").read_text(encoding="utf-8")
+    md = (run_dir / "audit_report.md").read_text(encoding="utf-8")
     assert "os.system" in html and "os.system" in md
     assert "http://" not in html and "https://" not in html
 
@@ -226,5 +227,5 @@ def test_real_yasa_discloses_parse_failure_and_marks_partial(
     assert not (caller_cwd / "logs").exists()
     assert not (repo / "logs").exists()
     assert compute_directory_fingerprint(repo) == before
-    html = (out_dir / "audit_report.html").read_text(encoding="utf-8")
+    html = (out_dir / report.run_id / "audit_report.html").read_text(encoding="utf-8")
     assert "app/bad_syntax.py" in html

@@ -5,6 +5,58 @@
 - **严格防御性边界**：仅输出静态污点证据链、先证伪误报研判、面向普通开发者的 2 分钟是非核对清单与最小防御性修复建议；不生成攻击载荷（Exploit / Payload），不执行自动利用或单元测试生成。
 - **运行基线**：仅支持 Linux / WSL2（Ubuntu 24.04 原生 ext4 文件系统），Python 3.12 + `uv`。
 
+## 本地人工反馈与分享说明
+
+每次运行可以为整份报告保留一份评价。生成、阅读、汇总报告时都不会提问或自动创建 `feedback.json`。
+
+将下方的 `reports` 换成生成报告时的输出根目录，将 `0123456789abcdef` 换成终端显示的运行子目录名。省略 `--root` 时默认查找 `./eval_runs`。首次填写时，交互和脚本两种方式选一种即可。
+
+```bash
+# 方式一，在终端回答问题
+uv run yasa-agent feedback 0123456789abcdef --root reports
+
+# 方式二，使用脚本首次提交。已有反馈时退出 2，保留原文件
+uv run yasa-agent feedback 0123456789abcdef --root reports \
+  --helpful yes --decision no_action --reason duplicate --review-seconds 75
+
+# 已提交后，用脚本补录。未改字段保留，离开 no_action 时自动清空 reason
+uv run yasa-agent feedback 0123456789abcdef --root reports \
+  --update --decision acted --external-feedback yes
+```
+
+再次运行交互命令可以查看和修改现有评价，确认后才会保存。脚本修改需要显式传入 `--update`。上面的首次脚本提交会在该运行目录保存如下记录。
+
+```json
+{
+  "schema_version": "1.0",
+  "run_id": "0123456789abcdef",
+  "helpful": true,
+  "decision": "no_action",
+  "review_seconds": 75,
+  "external_feedback": null,
+  "reason": "duplicate"
+}
+```
+
+只删除 `feedback.json` 可撤回评价，原报告保留。删除整个运行目录会同时删除报告与评价，下一次统计将不再计入该次运行。仓库已忽略 `feedback.json`，自动导出包也不包含它。手工分享整个运行目录时，请先排除该文件。
+
+### 本地只读统计汇总（`yasa-agent stats`）
+
+```bash
+uv run yasa-agent stats reports
+```
+
+统计只读根目录下名称为 16 位小写十六进制的直接子目录，不写索引，不跟随符号链接或读取特殊文件。每次运行只读取一份启用版本的顶层报告（上限 16 MiB）和可选的 `feedback.json`（上限 16 KiB）。调用数、Token 用量按 `usage_status` 分组，不折算为费用。
+
+- 只有普通附件的目录会被忽略。出现孤立反馈、损坏、超限或冲突时，保留其余有效统计，列出异常计数并退出 2。
+- 根目录无法完整遍历或候选数超过 10,000 时，命令向标准错误输出 `STATS_INCOMPLETE`，退出 2，不展示部分汇总。
+
+三个比率分别计算，分母为零时显示 `N/A`。缺少反馈不代表未读、无帮助或未行动。
+
+  - **反馈覆盖率** = `有效反馈数 / 有效报告总数`（`helpful=null` 暂不确定与 `decision=pending` 待定均计入分子；未反馈与无效反馈仅保留在分母中）
+  - **有用率** = `有帮助数 / (有帮助数 + 无帮助数)`（仅统计明确回答 `helpful=true|false` 的有效反馈）
+  - **行动率** = `已行动数 / (已行动数 + 未行动数)`（仅统计明确选择 `decision=acted|no_action` 的有效反馈）
+
 ## 快速开始（Linux / WSL2）
 
 ### 1. 安装依赖与验证 CLI
@@ -77,10 +129,55 @@ uv run yasa-agent audit /path/to/python-lib --language python --sink-fallback au
 uv run yasa-agent audit /path/to/python-repo --offline --output /tmp/yasa-report-offline
 ```
 
-输出目录将生成三份离线可读报告：
-- `audit_report.json`（结构化版本化契约，供下游评测与回归脚本读取）
+输出目录将按 `<output>/<run_id>/` 新建独立运行子目录（连续运行不会覆盖前次结果，并在终端返回实际路径），包含三份离线可读报告：
+- `audit_report.json`（结构化版本化契约，供下游评测与回归脚本读取；前序展示文件与附件写完后最后原子发布）
 - `audit_report.md`（自包含 Markdown，动态围栏与 HTML 转义）
 - `audit_report.html`（零外链、Jinja2 自动转义的静态 HTML）
+- 若单份顶层报告超过 `16 MiB`，仍完整发布并维持原退出码，同时在终端提示不参与本地 `feedback` 与 `stats`。
+
+## 离线纯读取与渲染报告
+
+每个运行目录只有一份顶层报告。将示例末尾的路径替换为终端返回的 JSON 路径。读取文件后，解析和渲染都在内存中完成，无需本地引擎、运行配置或网络。渲染函数会先做脱敏，不会改写原文件。
+
+```python
+from pathlib import Path
+from yasa_agent.models import parse_audit_report_json
+from yasa_agent.report import render_html, render_markdown
+from yasa_agent.eval import parse_eval_report_json, parse_evolution_report_json
+from yasa_agent.eval.reporting import (
+    render_eval_html,
+    render_eval_markdown,
+    render_evolution_html,
+    render_evolution_markdown,
+)
+
+def render_report(path: Path) -> tuple[str, str]:
+    raw = path.read_bytes()
+    if path.name == "audit_report.json":
+        report = parse_audit_report_json(raw)
+        return render_markdown(report), render_html(report)
+    if path.name == "eval_report.json":
+        report = parse_eval_report_json(raw)
+        return render_eval_markdown(report), render_eval_html(report)
+    if path.name == "evolution_report.json":
+        report = parse_evolution_report_json(raw)
+        return render_evolution_markdown(report), render_evolution_html(report)
+    raise ValueError("请选择顶层报告 JSON")
+
+markdown, html = render_report(Path("reports/0123456789abcdef/eval_report.json"))
+```
+
+### 报告版本与正式切换条件
+
+| 命令 | 顶层文件 | 现行默认版本（不含 `elapsed_ms`） | 目标版本（仅顶层新增必填 `elapsed_ms`） |
+| --- | --- | --- | --- |
+| `audit` | `audit_report.json` | `AuditReport 1.2` | `AuditReport 1.3` |
+| `eval` | `eval_report.json` | `EvalReport 1.1` | `EvalReport 1.2` |
+| `evolve` | `evolution_report.json` | `EvolutionRunReport 1.0` | `EvolutionRunReport 1.1` |
+
+- 终端的 `ElapsedMs` 包括最终 JSON 的写出时间。仅目标版本含 `elapsed_ms`，取值在最终 JSON 序列化之前。计时尚未结束时生成的展示文件省略耗时，从目标版本 JSON 重新渲染可以看到该值。
+- 当前 `feedback` 和 `stats` 只接受表中对应的现行版本。离线验收通过不改变默认输出，草案版本不参与统计。
+- 三类报告各自独立切换。目标版本须完成正式冻结，保持既有六份 Schema 字节不变，并通过读取、展示、反馈、汇总及既有消费者的验收，才能切换为默认输出。
 
 ## CLI 退出码契约
 
@@ -88,10 +185,10 @@ uv run yasa-agent audit /path/to/python-repo --offline --output /tmp/yasa-report
 | ---: | --- |
 | `0` | 自检通过或完整执行成功（`COMPLETED`，告警数不决定退出码） |
 | `1` | 未归类内部错误 |
-| `2` | 参数冲突、配置/依赖校验失败或 `doctor` 失败（`CONFIG_ERROR`） |
+| `2` | 参数、配置或依赖校验失败，反馈冲突，统计出现异常或无法完整执行 |
 | `3` | 外部引擎失败、超时或输出非法（`ENGINE_ERROR` / `TIMED_OUT` / `INVALID_OUTPUT`） |
 | `4` | 部分完成，含解析失败、预算熔断或部分模型调用失败（`PARTIAL`） |
-| `5` | 报告写入失败（优先于原运行退出码，终端保留原运行状态） |
+| `5` | 反馈写入失败，或报告写入失败（优先于原运行退出码，终端保留原运行状态） |
 
 ## 数据发送与复核说明
 
@@ -147,23 +244,24 @@ uv run yasa-agent audit /path/to/python-repo \
   - `yasa` 子进程仅传入最小环境变量白名单，不透传宿主机模型 API Key；
   - 切片器、只读工具与验真器共用 `model_accessible_files`（固定 `dir_fd` + `O_NOFOLLOW` + `fstat` 256 KiB 上限），非白名单 `hop.snippet` 自动遮罩；
   - 非环回外部端点默认禁止发送源码（须显式配置 `allow_external_source_transfer: true`），本机 Magpie（`127.0.0.1`）默认受控放行；`Endpoint` 仅支持强类型 `reasoning_effort` 白名单；
-  - `--emit-advisories` 默认关闭，仅对验真通过且无历史幻觉拒绝的高置信条目在 `<output>/advisories/<finding_id>.md` 生成零载荷防御性草稿，严禁自动提交。
+  - `--emit-advisories` 默认关闭，仅对验真通过且无历史幻觉拒绝的高置信条目在 `<output>/<run_id>/advisories/<finding_id>.md` 生成零载荷防御性草稿，严禁自动提交。
 
 ## 文档与架构导航
 
-- [docs/README.md](docs/README.md)：文档中心索引
-- [docs/architecture.md](docs/architecture.md)：系统架构与 4 层权限隔离规范（V2.0，含 Change 1–4 现状与 Change 5 目标架构）
-- [docs/roadmap.md](docs/roadmap.md)：长期演进路线图（V3.0）
-- [docs/upstream-leads/](docs/upstream-leads/)：脱敏后的 YASA `0.2.30-inner-dev` 上游社区 Bug 最小复现草稿
+- [docs/README.md](docs/README.md)：文档中心索引（仅导航；现行日常使用与验证以本 README 为准）
+- [docs/architecture.md](docs/architecture.md)：系统架构与 4 层权限隔离历史快照（Change 1–4 现状与 Change 5 规划）
+- [docs/roadmap.md](docs/roadmap.md)：历史演进路线图（Change 1–7 已归档里程碑）
+- [docs/disclosure/README.md](docs/disclosure/README.md)：离线防御性披露审阅包指南（`package-disclosure`）
+- [docs/upstream-leads/yasa_issue_01_aiohttp_hang.md](docs/upstream-leads/yasa_issue_01_aiohttp_hang.md) / [docs/upstream-leads/yasa_issue_02_taintsource_hang.md](docs/upstream-leads/yasa_issue_02_taintsource_hang.md)：脱敏后的 YASA `0.2.30-inner-dev` 上游缺陷最小复现草稿
 
 ## 开发与离线测试
 
 ```bash
 # 离线确定性回归门禁（无本地 YASA / 无外网）
-uv run pytest --ignore=tests/test_yasa_wsl_integration.py --ignore=tests/test_change2_wsl_integration.py --ignore=tests/test_change3_wsl_integration.py --ignore=tests/test_change4_wsl_integration.py
-uv run ruff check .
+uv run pytest -q --ignore-glob='*/test_*_wsl_integration.py'
+uv run ruff check src tests
 uv run ruff format --check src tests
 
 # 本地 Linux / WSL2 真实 YASA 集成验收（需已安装 ~/.yasa-agent/tools/linux-x86-64/yasa/）
-uv run pytest -v -ra tests/test_yasa_wsl_integration.py tests/test_change2_wsl_integration.py tests/test_change3_wsl_integration.py tests/test_change4_wsl_integration.py
+uv run pytest -v -ra tests/test_*_wsl_integration.py
 ```

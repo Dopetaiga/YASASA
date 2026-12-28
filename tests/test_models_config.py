@@ -147,9 +147,11 @@ def test_trace_contract_boundaries(name: str) -> None:
         parse_audit_report_json(data)
     with pytest.raises(ValidationError, match="line_range"):
         AuditReport.model_validate_json(json.dumps(data))
-    for invalid in ({}, {"schema_version": "1.3"}, {"schema_version": []}):
+    for invalid in ({}, {"schema_version": "9.9"}, {"schema_version": []}):
         with pytest.raises(ValueError, match="schema_version"):
             parse_audit_report_json(invalid)
+    with pytest.raises(ValidationError, match="elapsed_ms"):
+        parse_audit_report_json(data | {"schema_version": "1.3"})
 
 
 def test_parse_line_range_tuple() -> None:

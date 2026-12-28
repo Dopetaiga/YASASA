@@ -1,22 +1,30 @@
 """Offline export of an existing audit report and optional defensive advisory drafts."""
 
+from __future__ import annotations
+
 import errno
 import json
 import os
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
-from tempfile import TemporaryDirectory
+from pathlib import Path, PureWindowsPath
+from tempfile import NamedTemporaryFile
+from typing import TYPE_CHECKING, Any
 
 import jinja2
 
-from ..models import AnyAuditReport
-from ..runner.staging import validate_output_dir
+from ..models import AnyAuditReport, AuditReportV13
 from ._advisory import eligible_advisory_items, render_advisory_markdown, write_advisory_drafts
-from ._disclosure import DisclosureConfigError, DisclosurePackageResult, package_disclosure_bundle
 from ._markdown import markdown
 from ._sanitize import sanitize_report
 from ._view import HIGH, REVIEW, REVIEW_NOTE, SECONDARY, WARNING_NOTE, ReportView, display
+
+if TYPE_CHECKING:
+    from ._disclosure import (
+        DisclosureConfigError,
+        DisclosurePackageResult,
+        package_disclosure_bundle,
+    )
 
 __all__ = [
     "DisclosureConfigError",
@@ -31,6 +39,19 @@ __all__ = [
     "sanitize_report",
     "write_reports",
 ]
+
+_DISCLOSURE_EXPORTS = frozenset(
+    {"DisclosureConfigError", "DisclosurePackageResult", "package_disclosure_bundle"}
+)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _DISCLOSURE_EXPORTS:
+        from . import _disclosure
+
+        return getattr(_disclosure, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 _ENV = jinja2.Environment(
     loader=jinja2.PackageLoader(__name__, "."),
@@ -51,6 +72,10 @@ class RenderedReportPaths:
     markdown_path: Path
     html_path: Path
     advisory_paths: dict[str, Path] = field(default_factory=dict)
+
+    @property
+    def run_dir(self) -> Path:
+        return self.json_path.parent
 
 
 def _html(view: ReportView) -> str:
@@ -73,6 +98,37 @@ def render_html(report: AnyAuditReport, *, extra_secrets: Sequence[str] = ()) ->
     return _html(ReportView(sanitize_report(report, extra_secrets=extra_secrets)))
 
 
+def _run_directory(root: Path, run_id: str) -> Path:
+    if (
+        not run_id.strip()
+        or run_id in {".", ".."}
+        or "/" in run_id
+        or "\\" in run_id
+        or "\x00" in run_id
+        or PureWindowsPath(run_id).drive
+    ):
+        raise ValueError("Invalid audit run ID")
+    return root / run_id
+
+
+def _check_no_symlinks(path: Path) -> None:
+    if path.is_symlink() or any(parent.is_symlink() for parent in path.absolute().parents):
+        raise OSError(errno.ELOOP, "Symbolic link in report path")
+
+
+def _stage_and_replace(path: Path, content: str) -> None:
+    _check_no_symlinks(path)
+    if path.exists() and not path.is_file():
+        raise OSError(errno.EISDIR if path.is_dir() else errno.EINVAL, "Invalid report target")
+    with NamedTemporaryFile(
+        mode="w", encoding="utf-8", newline="", dir=path.parent, delete_on_close=False
+    ) as staged:
+        staged.write(content)
+        staged.close()
+        _check_no_symlinks(path)
+        os.replace(staged.name, path)
+
+
 def write_reports(
     report: AnyAuditReport,
     output_dir: Path,
@@ -80,8 +136,11 @@ def write_reports(
     target_dir: Path | None = None,
     extra_secrets: Sequence[str] = (),
     emit_advisories: bool = False,
+    elapsed_ms_fn: Callable[[], int] | None = None,
 ) -> RenderedReportPaths:
-    """Stage only redacted text and replace each destination without following file links."""
+    """Publish redacted display files first, then atomically publish audit_report.json last."""
+    from ..runner.staging import validate_output_dir
+
     try:
         validate_output_dir(output_dir, target_dir)
     except ValueError as exc:
@@ -91,36 +150,43 @@ def write_reports(
     target = "报告目录"
     advisory_paths: dict[str, Path] = {}
     try:
+        run_dir = _run_directory(output_dir, cleaned.run_id)
+        _check_no_symlinks(output_dir)
+        _check_no_symlinks(run_dir)
+        if output_dir.exists() and not output_dir.is_dir():
+            raise OSError(errno.ENOTDIR, "Output root is not a directory")
+        output_dir.mkdir(parents=True, exist_ok=True)
+        run_dir.mkdir(exist_ok=False)
+
         if emit_advisories:
             target = "advisories"
-            advisory_paths = write_advisory_drafts(cleaned, output_dir)
+            advisory_paths = write_advisory_drafts(cleaned, run_dir)
 
         advisory_links = {fid: f"advisories/{fid}.md" for fid in advisory_paths}
-        view = ReportView(cleaned, advisory_links=advisory_links)
+        # Timed exports sample elapsed_ms only after both views have been published.
+        view = ReportView(
+            cleaned, advisory_links=advisory_links, show_elapsed=elapsed_ms_fn is None
+        )
         paths = RenderedReportPaths(
-            output_dir / "audit_report.json",
-            output_dir / "audit_report.md",
-            output_dir / "audit_report.html",
+            run_dir / "audit_report.json",
+            run_dir / "audit_report.md",
+            run_dir / "audit_report.html",
             advisory_paths=advisory_paths,
         )
 
-        documents = {
-            paths.json_path: json.dumps(
-                cleaned.model_dump(mode="json"), ensure_ascii=False, indent=2
-            ),
-            paths.markdown_path: markdown(view),
-            paths.html_path: _html(view),
-        }
-        output_dir.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory(dir=output_dir) as staging:
-            for path, content in documents.items():
-                target = path.name
-                if path.is_dir():
-                    raise IsADirectoryError(errno.EISDIR, "目标为目录")
-                (Path(staging) / target).write_text(content, encoding="utf-8")
-            for path in documents:
-                target = path.name
-                (Path(staging) / target).replace(path)
+        for path, content in (
+            (paths.markdown_path, markdown(view)),
+            (paths.html_path, _html(view)),
+        ):
+            target = path.name
+            _stage_and_replace(path, content)
+
+        if elapsed_ms_fn is not None and isinstance(cleaned, AuditReportV13):
+            cleaned = cleaned.model_copy(update={"elapsed_ms": elapsed_ms_fn()})
+
+        target = paths.json_path.name
+        json_text = json.dumps(cleaned.model_dump(mode="json"), ensure_ascii=False, indent=2)
+        _stage_and_replace(paths.json_path, json_text)
     except (OSError, ValueError) as exc:
         # Do not include arbitrary paths or OS-supplied input in terminal diagnostics.
         if isinstance(exc, OSError) and exc.errno:

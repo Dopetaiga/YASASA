@@ -89,16 +89,21 @@ def evaluate_model_access(
 
 
 def validate_output_dir(output_dir: Path, target_dir: Path | None = None) -> Path:
-    """Reject symlink output_dir itself or an output_dir resolving inside target_dir."""
+    """Reject symlink output_dir (or symlink ancestors) or an output_dir inside target_dir."""
     expanded = output_dir.expanduser()
-    try:
-        st = os.lstat(expanded)
-    except FileNotFoundError:
-        st = None
-    except OSError as exc:
-        raise ValueError(f"Cannot inspect output_dir: {exc}") from None
-    if st is not None and stat.S_ISLNK(st.st_mode):
-        raise ValueError("output_dir must not itself be a symlink")
+    cur = Path("/")
+    for part in expanded.absolute().parts[1:]:
+        if part == ".":
+            continue
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            break
+        except OSError as exc:
+            raise ValueError(f"Cannot inspect output_dir: {exc}") from None
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError("output_dir must not itself be a symlink or traverse a symlink")
 
     resolved_output = expanded.resolve(strict=False)
     if target_dir is not None:

@@ -4,7 +4,7 @@ import errno
 import html
 import os
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 from tempfile import NamedTemporaryFile
@@ -17,9 +17,11 @@ from ..report import ReportWriteError
 from ..security import HEADER_FIELD_PATTERN, REDACTED_TOKEN, Redactor
 from .models import (
     AnyEvalReport,
+    AnyEvolutionReport,
     BaselineResult,
     BaselineResultV1,
-    EvolutionRunReport,
+    EvalReportV12,
+    EvolutionRunReportV11,
     RoundRecord,
     SplitMetrics,
     UpstreamEngineLead,
@@ -104,10 +106,10 @@ def sanitize_eval_report[T: AnyEvalReport](report: T, *, extra_secrets: Sequence
     )
 
 
-def sanitize_evolution_report(
-    report: EvolutionRunReport, *, extra_secrets: Sequence[str] = ()
-) -> EvolutionRunReport:
-    return EvolutionRunReport.model_validate(
+def sanitize_evolution_report[T: AnyEvolutionReport](
+    report: T, *, extra_secrets: Sequence[str] = ()
+) -> T:
+    return type(report).model_validate(
         sanitize_experiment_value(report, extra_secrets=extra_secrets)
     )
 
@@ -123,9 +125,15 @@ def _block(text: str) -> str:
     return f"{fence}\n{html.escape(text, quote=False)}\n{fence}"
 
 
-def _summary(report: AnyEvalReport | EvolutionRunReport) -> list[str]:
+def _summary(report: AnyEvalReport | AnyEvolutionReport, *, show_elapsed: bool) -> list[str]:
+    elapsed_part = (
+        f" · 耗时 {report.elapsed_ms} ms"
+        if show_elapsed and isinstance(report, (EvalReportV12, EvolutionRunReportV11))
+        else ""
+    )
     lines = [
-        f"- 运行 {_inline(report.run_id)} · {report.run_status} · {report.created_at.isoformat()}",
+        f"- 运行 {_inline(report.run_id)} · {report.run_status} · "
+        f"{report.created_at.isoformat()}{elapsed_part}",
         f"- 数据集 {_inline(report.dataset_name)} · 版本 {report.schema_version}",
         f"- Token {report.total_tokens}（{report.usage_status}）"
         f"· LLM 调用 {report.total_llm_calls}",
@@ -160,8 +168,8 @@ def _baseline(baseline: BaselineResult | BaselineResultV1 | None) -> list[str]:
     ]
 
 
-def _eval_markdown(report: AnyEvalReport) -> str:
-    lines = ["# YASA 基线评测", "", *_summary(report)]
+def _eval_markdown(report: AnyEvalReport, *, show_elapsed: bool = True) -> str:
+    lines = ["# YASA 基线评测", "", *_summary(report, show_elapsed=show_elapsed)]
     if not report.baselines:
         lines.extend(["基线不可用", ""])
     for index, baseline in enumerate(report.baselines, 1):
@@ -198,11 +206,11 @@ def _leads_markdown(leads: Sequence[UpstreamEngineLead]) -> str:
     return "\n".join(lines)
 
 
-def _evolution_markdown(report: EvolutionRunReport) -> str:
+def _evolution_markdown(report: AnyEvolutionReport, *, show_elapsed: bool = True) -> str:
     lines = [
         "# YASA 受控进化",
         "",
-        *_summary(report),
+        *_summary(report, show_elapsed=show_elapsed),
         f"停止原因 {report.stop_reason} · dry_run={report.dry_run}",
         "",
         "## Round 0 · 初始基线",
@@ -246,15 +254,17 @@ def _evolution_markdown(report: EvolutionRunReport) -> str:
     return "\n".join(lines)
 
 
-def _eval_html(report: AnyEvalReport) -> str:
+def _eval_html(report: AnyEvalReport, *, show_elapsed: bool = True) -> str:
     return _ENV.get_template("eval_report.html").render(
-        report=report, chart=build_baseline_bar_chart(report.baselines)
+        report=report, show_elapsed=show_elapsed, chart=build_baseline_bar_chart(report.baselines)
     )
 
 
-def _evolution_html(report: EvolutionRunReport) -> str:
+def _evolution_html(report: AnyEvolutionReport, *, show_elapsed: bool = True) -> str:
     return _ENV.get_template("evolution_report.html").render(
-        report=report, chart=build_evolution_line_chart(report.initial_baseline, report.rounds)
+        report=report,
+        show_elapsed=show_elapsed,
+        chart=build_evolution_line_chart(report.initial_baseline, report.rounds),
     )
 
 
@@ -267,12 +277,12 @@ def render_eval_html(report: AnyEvalReport, *, extra_secrets: Sequence[str] = ()
 
 
 def render_evolution_markdown(
-    report: EvolutionRunReport, *, extra_secrets: Sequence[str] = ()
+    report: AnyEvolutionReport, *, extra_secrets: Sequence[str] = ()
 ) -> str:
     return _evolution_markdown(sanitize_evolution_report(report, extra_secrets=extra_secrets))
 
 
-def render_evolution_html(report: EvolutionRunReport, *, extra_secrets: Sequence[str] = ()) -> str:
+def render_evolution_html(report: AnyEvolutionReport, *, extra_secrets: Sequence[str] = ()) -> str:
     return _evolution_html(sanitize_evolution_report(report, extra_secrets=extra_secrets))
 
 
@@ -297,20 +307,41 @@ def _run_directory(root: Path, run_id: str) -> Path:
 
 
 def _check_target(path: Path) -> None:
-    if path.is_symlink() or any(parent.is_symlink() for parent in path.parents):
+    if path.is_symlink() or any(parent.is_symlink() for parent in path.absolute().parents):
         raise OSError(errno.ELOOP, "Symbolic link in report path")
     if path.exists() and not path.is_file():
         raise OSError(errno.EISDIR if path.is_dir() else errno.EINVAL, "Invalid report target")
 
 
-def _publish(documents: dict[Path, str], run_dir: Path, status: str) -> None:
-    """Preflight the whole set, then publish individually without exposing partial files."""
+def _check_dir_target(path: Path) -> None:
+    if path.is_symlink() or any(parent.is_symlink() for parent in path.absolute().parents):
+        raise OSError(errno.ELOOP, "Symbolic link in report directory")
+    if path.exists() and not path.is_dir():
+        raise OSError(errno.ENOTDIR, "Report root is not a directory")
+
+
+def _publish(
+    documents: dict[Path, str],
+    json_path: Path,
+    json_builder: Callable[[], str],
+    run_dir: Path,
+    status: str,
+) -> None:
+    """Create fresh run_dir, publish display/attachment files first, then publish JSON last."""
     visible = []
     target = "报告目录"
     try:
-        for path in documents:
+        output_root = run_dir.parent
+        _check_dir_target(output_root)
+        if run_dir.is_symlink() or run_dir.exists():
+            raise OSError(errno.EEXIST, "Run directory already exists")
+        for path in (*documents, json_path):
             target = str(path.relative_to(run_dir))
             _check_target(path)
+
+        output_root.mkdir(parents=True, exist_ok=True)
+        run_dir.mkdir(exist_ok=False)
+
         for path, content in documents.items():
             target = str(path.relative_to(run_dir))
             _check_target(path)
@@ -323,6 +354,18 @@ def _publish(documents: dict[Path, str], run_dir: Path, status: str) -> None:
                 _check_target(path)
                 os.replace(staged.name, path)
                 visible.append(target)
+
+        target = str(json_path.relative_to(run_dir))
+        _check_target(json_path)
+        json_content = json_builder()
+        with NamedTemporaryFile(
+            mode="w", encoding="utf-8", newline="", dir=json_path.parent, delete_on_close=False
+        ) as staged:
+            staged.write(json_content)
+            staged.close()
+            _check_target(json_path)
+            os.replace(staged.name, json_path)
+            visible.append(target)
     except (OSError, ValueError) as exc:
         reason = (
             os.strerror(exc.errno) if isinstance(exc, OSError) and exc.errno else type(exc).__name__
@@ -334,7 +377,11 @@ def _publish(documents: dict[Path, str], run_dir: Path, status: str) -> None:
 
 
 def write_eval_reports(
-    report: AnyEvalReport, output_root: Path, *, extra_secrets: Sequence[str] = ()
+    report: AnyEvalReport,
+    output_root: Path,
+    *,
+    extra_secrets: Sequence[str] = (),
+    elapsed_ms_fn: Callable[[], int] | None = None,
 ) -> EvalReportPaths:
     try:
         cleaned = sanitize_eval_report(report, extra_secrets=extra_secrets)
@@ -346,18 +393,28 @@ def write_eval_reports(
             directory / "eval_report.html",
         )
         documents = {
-            paths.json_path: cleaned.model_dump_json(indent=2),
-            paths.markdown_path: _eval_markdown(cleaned),
-            paths.html_path: _eval_html(cleaned),
+            paths.markdown_path: _eval_markdown(cleaned, show_elapsed=elapsed_ms_fn is None),
+            paths.html_path: _eval_html(cleaned, show_elapsed=elapsed_ms_fn is None),
         }
     except Exception:
         raise ReportWriteError(f"无法准备评测报告（{report.run_status}）") from None
-    _publish(documents, directory, cleaned.run_status)
+
+    def _build_json() -> str:
+        final = cleaned
+        if elapsed_ms_fn is not None and isinstance(final, EvalReportV12):
+            final = final.model_copy(update={"elapsed_ms": elapsed_ms_fn()})
+        return final.model_dump_json(indent=2)
+
+    _publish(documents, paths.json_path, _build_json, directory, cleaned.run_status)
     return paths
 
 
 def write_evolution_reports(
-    report: EvolutionRunReport, output_root: Path, *, extra_secrets: Sequence[str] = ()
+    report: AnyEvolutionReport,
+    output_root: Path,
+    *,
+    extra_secrets: Sequence[str] = (),
+    elapsed_ms_fn: Callable[[], int] | None = None,
 ) -> EvolutionReportPaths:
     try:
         cleaned = sanitize_evolution_report(report, extra_secrets=extra_secrets)
@@ -373,9 +430,8 @@ def write_evolution_reports(
         if len(set(paths.round_dirs)) != len(paths.round_dirs):
             raise ValueError("Duplicate round index")
         documents = {
-            paths.json_path: cleaned.model_dump_json(indent=2),
-            paths.markdown_path: _evolution_markdown(cleaned),
-            paths.html_path: _evolution_html(cleaned),
+            paths.markdown_path: _evolution_markdown(cleaned, show_elapsed=elapsed_ms_fn is None),
+            paths.html_path: _evolution_html(cleaned, show_elapsed=elapsed_ms_fn is None),
             paths.leads_path: _leads_markdown(cleaned.upstream_leads),
         }
         if cleaned.initial_baseline is not None:
@@ -393,5 +449,12 @@ def write_evolution_reports(
                     train, holdout = record.train_metrics, record.holdout_metrics
     except Exception:
         raise ReportWriteError(f"无法准备进化报告（{report.run_status}）") from None
-    _publish(documents, directory, cleaned.run_status)
+
+    def _build_json() -> str:
+        final = cleaned
+        if elapsed_ms_fn is not None and isinstance(final, EvolutionRunReportV11):
+            final = final.model_copy(update={"elapsed_ms": elapsed_ms_fn()})
+        return final.model_dump_json(indent=2)
+
+    _publish(documents, paths.json_path, _build_json, directory, cleaned.run_status)
     return paths

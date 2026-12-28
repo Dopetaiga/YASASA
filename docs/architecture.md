@@ -1,6 +1,6 @@
 # YASA-Agent 系统架构与安全边界规范（V2.0）
 
-> **文档基准**：对齐 Change 1（`mvp-static-audit-core`）、Change 2（`controlled-rsi-eval-loop`）、Change 3（`bounded-audit-agent`）与 Change 4（`multilang-jsts-and-python-hardening`）的当前真实实现（~13.2K LOC Python 3.12），并锁定 **Change 5 目标演进架构**（双通道候选发现 + 统一 `BoundedAgentLoop` + 进化侧有界 Agent + 统一 `security/` 脱敏收敛）。
+> **历史范围说明**：本文档记录 Change 1（`mvp-static-audit-core`）至 Change 4（`multilang-jsts-and-python-hardening`）的阶段性实现现状，并保留 Change 5 目标架构规划快照。Change 6–8 之后的现行 CLI 用法、分运行输出目录、本地反馈/汇总与离线测试入口请以根 [README.md](../README.md) 为准。
 
 ---
 

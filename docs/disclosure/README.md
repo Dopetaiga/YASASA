@@ -8,14 +8,14 @@
 
 ```sh
 yasa-agent package-disclosure \
-  --report audit/audit_report.json \
-  --eval-report eval/eval_report.json \
+  --report audit/<run_id>/audit_report.json \
+  --eval-report eval/<run_id>/eval_report.json \
   --upstream-leads leads \
   --target-root repo \
   --output review-001
 ```
 
-- 每份报告须为不超过 16 MiB 的 UTF-8 普通 JSON 文件。当前接受冻结版 AuditReport 1.0、1.1、1.2 和 EvalReport 1.0、1.1，拒绝所有草案。请保留原始版本号。
+- 每份报告须为不超过 16 MiB 的 UTF-8 普通 JSON 文件。当前接受冻结版 AuditReport 1.0、1.1、1.2 和 EvalReport 1.0、1.1，拒绝所有草案。请保留原始版本号。运行目录中的个人 `feedback.json` 不会被自动导出包读取或附带。
 - 所有路径分量都不能是符号链接。输出父目录须已存在，请使用自己控制的目录。输出不能与任一报告的父目录、线索目录或目标仓相同或互相包含。
 - `--target-root` 只用于核对路径边界。打包器不会比对仓库指纹或重验引文。省略该参数时，索引会明确标记目标仓边界未经校验。
 - `--upstream-leads` 最多接受 20 个直接子级 UTF-8 普通文件，每个不超过 256 KiB。文件名以字母、数字或下划线开头，可含点和连字符，以小写 `.md` 结尾。隐藏项、子目录、链接、其他文件都会导致整包拒绝。请先人工筛查内容，避免在文件名中写入敏感信息。
