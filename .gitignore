@@ -9,6 +9,7 @@ dist/
 # Runtime logs & local caches/databases
 logs/
 *.log
+!tests/fixtures/*.log
 *.db
 *.sqlite
 *.sqlite3

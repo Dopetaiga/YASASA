@@ -18,14 +18,13 @@ Running `yasa 0.2.30-inner-dev` (`PythonAnalyzer` / `taint_flow_python_input`) a
 - **OS**: Linux / WSL2 (Ubuntu 24.04 x86_64)
 - **Memory Parameter**: `YASA_EP_MEM_LIMIT_DELTA_MB=512`
 - **Timeout**: `120s` external timeout
-- **Target Repo**: `https://github.com/jelmer/dulwich` at commit **`<DULWICH_COMMIT_SHA>`**
-  *(Verification note: the local `dulwich` checkout was not accessible when preparing this draft; record the exact SHA locally with `git -C /tmp/repro_dulwich rev-parse HEAD` before submitting.)*
+- **Target Repo**: `https://github.com/jelmer/dulwich` at commit **`4b0d4308e9af30b10566768080b08ec366a19e1c`**
 
 ## Target Modules (9-File Repro Set)
 
 Verified from the 8-module control run (`files_scanned: 8`, entrypoints `152/159`–`159/159`) plus `dulwich/aiohttp/server.py`:
 
-1. `dulwich/aiohttp/server.py` *(verify locally whether `dulwich/aiohttp/` contains other files beyond `server.py`, e.g., `__init__.py`)*
+1. `dulwich/aiohttp/server.py` (with `dulwich/aiohttp/__init__.py` — verified minimal 2-file set reproduces the hang in isolation)
 2. `dulwich/bundle_uri.py`
 3. `dulwich/filters.py`
 4. `dulwich/hooks.py`
@@ -39,7 +38,7 @@ Verified from the 8-module control run (`files_scanned: 8`, entrypoints `152/159
 
 ## Minimal Reproduction Steps
 
-1. Clone upstream `dulwich` (`https://github.com/jelmer/dulwich`) into `/tmp/repro_dulwich` and check out `<DULWICH_COMMIT_SHA>`.
+1. Clone upstream `dulwich` (`https://github.com/jelmer/dulwich`) into `/tmp/repro_dulwich` and check out `4b0d4308e9af30b10566768080b08ec366a19e1c`.
 2. Stage the 9 target module paths above into `/tmp/repro_stage` preserving the `dulwich/...` directory layout.
 3. Save the rule config below to `/tmp/repro_rules.json` (verbatim copy of the `python_mvp_cwe.json` rules used during the probe).
 4. Run YASA from an isolated working directory `/tmp/repro_cwd`:
@@ -235,6 +234,15 @@ echo "exit_code=$?"
 <Python subprocess exit code: -15 (SIGTERM); GNU `timeout 120` exit code: 124>
 ```
 
+### Minimal 2-File Repro Verification (`dulwich/aiohttp/__init__.py` + `server.py`)
+
+Verified locally against `dulwich@4b0d4308e9af30b10566768080b08ec366a19e1c` with GNU `timeout 20` and `python_mvp_cwe.json`:
+
+- **With `YASA_EP_MEM_LIMIT_DELTA_MB=512`**: `1/8 /dulwich/aiohttp/server.get_loose_object` completed in `143ms`; hung on `2/8 /dulwich/aiohttp/server.get_text_file` → GNU `timeout` exit code **`124`**.
+- **Without `YASA_EP_MEM_LIMIT_DELTA_MB`**: `1/8 /dulwich/aiohttp/server.get_loose_object` completed in `86ms`; hung on `2/8 /dulwich/aiohttp/server.get_text_file` → GNU `timeout` exit code **`124`**.
+
+This confirms the hang is independent of `YASA_EP_MEM_LIMIT_DELTA_MB` and does not require the other 8 `dulwich` modules.
+
 ### Corroborating Isolated-Shard Observation (`dulwich/aiohttp/` Only)
 
 In a separate sharded run (`timeout_seconds: 20`, `YASA_EP_MEM_LIMIT_DELTA_MB=512`), staging only `dulwich/aiohttp/` produced `8` entrypoints and reproduced the same hang on entrypoint `2/8`:
@@ -284,10 +292,9 @@ Wrapper `stage_timings_ms` for the same control run: `INIT: 196ms`, `SCAN: 16,52
 
 ## Pre-Submission Human Checklist *(remove before posting publicly)*
 
-- [ ] Replace `<DULWICH_COMMIT_SHA>` with the exact commit SHA from your local `dulwich` clone (`git rev-parse HEAD`).
-- [ ] Verify whether `dulwich/aiohttp/` contains any files beyond `server.py` (e.g., `__init__.py`) and update the 9-file list if needed.
-- [ ] Re-test the repro command (and the minimal `aiohttp/`-only run) on the latest `antgroup/YASA-Engine` release; update version/commit if still reproducible.
-- [ ] Verify whether `YASA_EP_MEM_LIMIT_DELTA_MB=512` affects reproduction (test both with and without the env var, and note the result).
-- [ ] Confirm exit code `124` from GNU `timeout 120` in your local reproduction log.
-- [ ] Search existing `antgroup/YASA-Engine` GitHub Issues for duplicates (e.g., `PythonAnalyzer`, `symbolInterpret`, hang, timeout).
+- [x] `dulwich` commit SHA pinned: `4b0d4308e9af30b10566768080b08ec366a19e1c`.
+- [x] Verified `dulwich/aiohttp/` contains `__init__.py` and `server.py`, and that this 2-file minimal set reproduces the hang directly.
+- [x] Verified reproduction both with and without `YASA_EP_MEM_LIMIT_DELTA_MB=512`.
+- [x] Confirmed GNU `timeout` exit code **`124`**.
+- [ ] Check whether a newer `antgroup/YASA-Engine` release exists beyond `0.2.30-inner-dev (build 20260717, commit 68ee3cea)` and search existing GitHub Issues for duplicates.
 - [ ] Remove this checklist section and confirm no private paths, usernames, or tokens remain before posting.
