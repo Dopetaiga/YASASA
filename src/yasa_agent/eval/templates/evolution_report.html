@@ -1,0 +1,71 @@
+{% extends "base.html" %}
+{% set title = "YASA 受控进化" %}
+{% block status %}
+  <p>停止原因 {{ report.stop_reason }} · dry_run={{ report.dry_run }}</p>
+{% endblock %}
+{% block content %}
+{% if chart.nodes %}
+<section>
+  <h2>各轮候选 F1</h2>
+  <p class="legend"><span class="series1">● Train F1</span><span class="series2">● Holdout F1</span></p>
+  <div class="scroll">
+    <svg role="img" aria-label="初始基线与各轮候选 F1 和门禁判定" width="{{ chart.width }}" height="312" viewBox="0 0 {{ chart.width }} 312">
+      {{ grid(chart.width) }}
+      {% for series, segments in [('series1',chart.train_segments), ('series2',chart.holdout_segments)] %}
+        {% for segment in segments %}
+        <polyline class="{{ series }}" points="{% for point in segment %}{{ point.x }},{{ point.y }} {% endfor %}"/>
+        {% endfor %}
+      {% endfor %}
+      {% for node in chart.nodes %}
+      <g text-anchor="middle" data-round="{{ node.index }}">
+        <text x="{{ node.x }}" y="249">Round {{ node.index }}</text>
+        <text x="{{ node.x }}" y="269" class="{{ node.decision or 'baseline' }}">
+          {{ '初始基线' if node.index == 0 else node.decision or '门禁中断' }}
+        </text>
+        {% for name, point in [('Train',node.train), ('Holdout',node.holdout)] %}
+          {% if point is not none %}
+          <circle class="series{{ loop.index }}" cx="{{ point.x }}" cy="{{ point.y }}" r="{{ 7 if loop.first else 4 }}" data-series="{{ name }}">
+            <title>Round {{ node.index }} · {{ name }} F1 {{ "%.2f%%"|format(point.f1 * 100) }}</title>
+          </circle>
+          {% endif %}
+        {% endfor %}
+        {% if node.train is none or node.holdout is none %}
+        <text x="{{ node.x }}" y="291">{{ 'Train ' if node.train is none }}{{ 'Holdout ' if node.holdout is none }}缺失</text>
+        {% endif %}
+      </g>
+      {% endfor %}
+    </svg>
+  </div>
+</section>
+{% endif %}
+<section>
+  <h2>初始基线</h2>{{ baseline(report.initial_baseline) }}
+  <h2>最终生效基线</h2>{{ baseline(report.final_baseline) }}
+</section>
+{% for record in report.rounds %}
+<section>
+  <h2>Round {{ record.round_index }} · {{ record.decision or "门禁中断" }}</h2>
+  <p>committed={{ "未知" if record.committed is none else record.committed }} · Token {{ record.tokens_used }} · LLM 调用 {{ record.llm_calls_used }}</p>
+  <pre>{{ record.decision_reason }}</pre>
+  {{ metrics(record.train_metrics, record.holdout_metrics) }}
+  {% for attr in record.attributions %}
+    <p>{{ attr.case_id }} · {{ attr.failure_type }} · {{ attr.category }} · {{ "%.2f%%"|format(attr.confidence * 100) }} · {{ attr.summary }}</p>
+  {% endfor %}
+  {% if record.candidate_patch %}
+    <details><summary>候选补丁 {{ record.candidate_patch.target_rel_path }}</summary>
+      <p>{{ record.candidate_patch.rationale }}</p>
+      <pre>{{ record.candidate_patch.unified_diff }}</pre>
+    </details>
+  {% endif %}
+</section>
+{% endfor %}
+<section>
+  <h2>YASA 引擎线索</h2>
+  {% for lead in report.upstream_leads %}
+    <h3>{{ lead.lead_id }} · {{ lead.gap_type }}</h3>
+    <p>{{ lead.case_id }} · {{ lead.cwe_tag }} · YASA {{ lead.yasa_version or "未知" }}</p>
+    <p>{{ lead.summary }}</p>
+    <pre>{{ lead.repro_notes }}</pre>
+  {% else %}<p>暂无上游引擎线索。</p>{% endfor %}
+</section>
+{% endblock %}

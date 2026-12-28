@@ -1,0 +1,33 @@
+# Example offline git_commit manifest template for researchers running yasa-agent eval
+# against locally cloned open-source repositories (zero network, read-only git archive).
+# Replace repo_url with local clone paths (e.g., /path/to/local/clones/<repo>) and pin
+# exact pre-patch / post-patch commit SHAs before running:
+#   yasa-agent eval --dataset benchmarks/real_cve_pairs_v1/real_git_manifest.example.yaml --output eval_runs
+dataset_name: real_oss_git_cve_template
+line_tolerance: 8
+cases:
+  - case_id: example_py_oss_cve_train
+    split: train
+    language: python
+    cwe_tag: CWE-22:PathTraversal
+    source_kind: git_commit
+    repo_url: /replace/with/local/clone/python_oss_repo
+    pre_patch_ref: "0000000000000000000000000000000000000001"
+    post_patch_ref: "0000000000000000000000000000000000000002"
+    target_file: src/app/storage.py
+    target_lines: [40, 55]
+    include_subdirs: [src/app]
+    description: Template train entry for a locally cloned Python OSS historical CVE commit pair.
+
+  - case_id: example_ts_oss_cve_holdout
+    split: holdout
+    language: typescript
+    cwe_tag: CWE-78:CommandInjection
+    source_kind: git_commit
+    repo_url: /replace/with/local/clone/ts_oss_repo
+    pre_patch_ref: "0000000000000000000000000000000000000003"
+    post_patch_ref: "0000000000000000000000000000000000000004"
+    target_file: packages/core/src/runner.ts
+    target_lines: [18, 30]
+    include_subdirs: [packages/core/src]
+    description: Template holdout entry for a locally cloned TypeScript OSS historical CVE commit pair.

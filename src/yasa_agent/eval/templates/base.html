@@ -1,0 +1,99 @@
+{% macro grid(width) %}
+  {% for y, label in [(24,'100%'),(74,'75%'),(124,'50%'),(174,'25%'),(224,'0%')] %}
+  <line x1="48" x2="{{ width - 12 }}" y1="{{ y }}" y2="{{ y }}" stroke="#ced9e0"/>
+  <text x="42" y="{{ y + 4 }}" text-anchor="end">{{ label }}</text>
+  {% endfor %}
+{% endmacro %}
+{% macro metric_row(label, m) %}
+  <tr><th scope="row">{{ label }}</th>
+  {% if m is none %}
+    <td colspan="7">缺失</td>
+  {% else %}
+    <td>{{ "%.2f%%"|format(m.recall * 100) }}</td><td>{{ "%.2f%%"|format(m.precision * 100) }}</td>
+    <td>{{ "%.2f%%"|format(m.post_patch_fp_elimination_rate * 100) }}</td>
+    <td>{{ "%.2f%%"|format(m.f1 * 100) }}</td><td>{{ m.eval_error_count }}</td>
+    <td>{{ m.budget_skipped_count }}</td><td>{{ m.total_tokens }}</td>
+  {% endif %}
+  </tr>
+{% endmacro %}
+{% macro metrics(train, holdout, overall=none) %}
+  <div class="scroll">
+    <table>
+      <thead><tr><th>分组</th><th>Recall</th><th>Precision</th><th>Post-Patch FP 消除率</th>
+        <th>F1</th><th>错误</th><th>预算跳过</th><th>Token</th></tr></thead>
+      <tbody>
+        {% if overall is not none %}{{ metric_row("总体", overall) }}{% endif %}
+        {{ metric_row("Train", train) }}
+        {{ metric_row("Holdout", holdout) }}
+      </tbody>
+    </table>
+  </div>
+{% endmacro %}
+{% macro baseline(b) %}
+  {% if b is not none %}
+    <p>{{ b.baseline }} · Token {{ b.total_tokens }}（{{ b.usage_status }}）· LLM 调用 {{ b.llm_calls_used }}</p>
+    {{ metrics(b.train, b.holdout, b.overall) }}
+  {% else %}
+    <p>基线不可用</p>
+  {% endif %}
+{% endmacro %}
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ title }} · {{ report.run_id }}</title>
+  <style>
+    * { box-sizing: border-box }
+    body { margin: auto; max-width: 1100px; padding: 2rem 4%; color: #183244;
+      background: #f4f7fa; font: 16px/1.6 system-ui,sans-serif; overflow-wrap: anywhere }
+    header { border-top: 5px solid #146b65; padding: 1rem 0 }
+    h1,h2,h3,p { margin: .4rem 0 }
+    h2 { font-size: 1.18rem }
+    header strong { color: #146b65 }
+    section,aside { margin: 1rem 0; padding: 1.25rem; background: white;
+      border: 1px solid #d8e1e8; border-radius: .7rem }
+    aside { border-left: 5px solid #b36216 }
+    .scroll { overflow-x: auto }
+    table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums }
+    th,td { padding: .5rem; border-bottom: 1px solid #d8e1e8; text-align: right; white-space: nowrap }
+    th:first-child,td:first-child { text-align: left }
+    thead,pre { background: #f4f7fa }
+    pre { white-space: pre-wrap; padding: .75rem; margin: .5rem 0 }
+    summary { cursor: pointer; margin-top: .8rem }
+    svg { display: block; margin: 0 auto; font: 13px system-ui,sans-serif; fill: #183244 }
+    .legend { display: flex; gap: 1rem; flex-wrap: wrap; font-weight: 600; font-size: .9rem }
+    .series1 { color: #146b65; fill: #146b65 }
+    .series2 { color: #3256b5; fill: #3256b5 }
+    .series3 { color: #a04c18; fill: #a04c18 }
+    svg polyline[class] { fill: none; stroke: currentColor; stroke-width: 3 }
+    polyline.series2 { stroke-dasharray: 6 4 }
+    .ACCEPTED { fill: #107048 }
+    .ROLLED_BACK { fill: #ac3b2a }
+    .REJECTED_PRECHECK { fill: #965500 }
+    .NO_CANDIDATE { fill: #596778 }
+  </style>
+</head>
+<body>
+<header>
+  <strong>{{ report.run_status }} · {{ report.run_id }}</strong>
+  <h1>{{ title }}</h1>
+  <p>{{ report.dataset_name or "数据集未知" }} · {{ report.created_at.isoformat() }} · 报告版本 {{ report.schema_version }}</p>
+  <p>Token {{ report.total_tokens }}（{{ report.usage_status }}） · LLM 调用 {{ report.total_llm_calls }}
+    · 缓存命中 {{ report.cache_hits }} · 未命中 {{ report.cache_misses }}</p>
+  {% block status %}{% endblock %}
+  <details><summary>版本、指纹与分层用量</summary>
+    <p>Agent {{ report.app_version }} · YASA {{ report.yasa_version or "未知" }}</p>
+    <p>数据集指纹 {{ report.dataset_fingerprint or "未知" }}</p>
+    <p>配置指纹 {{ report.config_fingerprint or "未知" }}</p>
+    {% for tier, tokens in report.tokens_by_tier.items() %}<p>{{ tier }} · {{ tokens }} Token</p>{% endfor %}
+  </details>
+</header>
+{% if report.warnings %}
+<aside role="alert"><h2>运行警示</h2>
+  {% for warning in report.warnings %}<pre>{{ warning }}</pre>{% endfor %}
+</aside>
+{% endif %}
+<main>{% block content %}{% endblock %}</main>
+</body>
+</html>

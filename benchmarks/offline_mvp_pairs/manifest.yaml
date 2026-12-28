@@ -1,0 +1,102 @@
+dataset_name: offline_mvp_pairs
+line_tolerance: 5
+cases:
+  - case_id: train-cwe78-os-system
+    split: train
+    cwe_tag: CWE-78:CommandInjection
+    source_kind: local_dir
+    pre_patch_ref: cases/train-cwe78-os-system/pre
+    post_patch_ref: cases/train-cwe78-os-system/post
+    target_file: app/helper.py
+    target_lines: [4, 6]
+    description: FastAPI route passes host parameter into os.system without validation.
+
+  - case_id: train-cwe22-open
+    split: train
+    cwe_tag: CWE-22:PathTraversal
+    source_kind: local_dir
+    pre_patch_ref: cases/train-cwe22-open/pre
+    post_patch_ref: cases/train-cwe22-open/post
+    target_file: app/helper.py
+    target_lines: [4, 6]
+    description: FastAPI route passes filename into built-in open without boundary check.
+
+  - case_id: train-cwe918-urlopen
+    split: train
+    cwe_tag: CWE-918:SSRF
+    source_kind: local_dir
+    pre_patch_ref: cases/train-cwe918-urlopen/pre
+    post_patch_ref: cases/train-cwe918-urlopen/post
+    target_file: app/helper.py
+    target_lines: [4, 6]
+    description: FastAPI route fetches arbitrary URL with urllib.request.urlopen.
+
+  - case_id: train-cwe78-custom-wrapper
+    split: train
+    cwe_tag: CWE-78:CommandInjection
+    source_kind: local_dir
+    pre_patch_ref: cases/train-cwe78-custom-wrapper/pre
+    post_patch_ref: cases/train-cwe78-custom-wrapper/post
+    target_file: app/helper.py
+    target_lines: [4, 6]
+    description: Custom shell_exec_tool wrapper not modeled in initial MVP rules.
+
+  - case_id: train-cwe22-io-open
+    split: train
+    cwe_tag: CWE-22:PathTraversal
+    source_kind: local_dir
+    pre_patch_ref: cases/train-cwe22-io-open/pre
+    post_patch_ref: cases/train-cwe22-io-open/post
+    target_file: app/helper.py
+    target_lines: [4, 6]
+    description: FastAPI route reads arbitrary path via io.open before basename allowlist patch.
+
+  - case_id: train-cwe918-requests
+    split: train
+    cwe_tag: CWE-918:SSRF
+    source_kind: local_dir
+    pre_patch_ref: cases/train-cwe918-requests/pre
+    post_patch_ref: cases/train-cwe918-requests/post
+    target_file: app/helper.py
+    target_lines: [4, 6]
+    description: FastAPI route forwards untrusted URL to requests.get.
+
+  - case_id: train-engine-parse-gap
+    split: train
+    cwe_tag: CWE-78:CommandInjection
+    source_kind: local_dir
+    pre_patch_ref: cases/train-engine-parse-gap/pre
+    post_patch_ref: cases/train-engine-parse-gap/post
+    target_file: app/legacy_except.py
+    target_lines: [4, 8]
+    description: PEP 758 unparenthesized multi-except syntax triggers uast4py parse failure.
+
+  - case_id: holdout-cwe78-custom-wrapper
+    split: holdout
+    cwe_tag: CWE-78:CommandInjection
+    source_kind: local_dir
+    pre_patch_ref: cases/holdout-cwe78-custom-wrapper/pre
+    post_patch_ref: cases/holdout-cwe78-custom-wrapper/post
+    target_file: app/helper.py
+    target_lines: [4, 6]
+    description: Holdout pair using the same custom shell_exec_tool wrapper for generalization check.
+
+  - case_id: holdout-cwe22-open
+    split: holdout
+    cwe_tag: CWE-22:PathTraversal
+    source_kind: local_dir
+    pre_patch_ref: cases/holdout-cwe22-open/pre
+    post_patch_ref: cases/holdout-cwe22-open/post
+    target_file: app/helper.py
+    target_lines: [4, 6]
+    description: Holdout FastAPI route opening untrusted file path before allowlist patch.
+
+  - case_id: holdout-cwe918-urlopen
+    split: holdout
+    cwe_tag: CWE-918:SSRF
+    source_kind: local_dir
+    pre_patch_ref: cases/holdout-cwe918-urlopen/pre
+    post_patch_ref: cases/holdout-cwe918-urlopen/post
+    target_file: app/helper.py
+    target_lines: [4, 6]
+    description: Holdout FastAPI route calling urllib.request.urlopen on untrusted URL.

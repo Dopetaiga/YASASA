@@ -1,0 +1,905 @@
+{
+  "$defs": {
+    "ArtifactPatch": {
+      "additionalProperties": false,
+      "properties": {
+        "target_rel_path": {
+          "title": "Target Rel Path",
+          "type": "string"
+        },
+        "patch_kind": {
+          "enum": [
+            "rule_json",
+            "playbook_md"
+          ],
+          "title": "Patch Kind",
+          "type": "string"
+        },
+        "rationale": {
+          "title": "Rationale",
+          "type": "string"
+        },
+        "new_content": {
+          "title": "New Content",
+          "type": "string"
+        },
+        "unified_diff": {
+          "title": "Unified Diff",
+          "type": "string"
+        }
+      },
+      "required": [
+        "target_rel_path",
+        "patch_kind",
+        "rationale",
+        "new_content",
+        "unified_diff"
+      ],
+      "title": "ArtifactPatch",
+      "type": "object"
+    },
+    "BaselineResult": {
+      "additionalProperties": false,
+      "properties": {
+        "tokens_by_tier": {
+          "additionalProperties": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title": "Tokens By Tier",
+          "type": "object"
+        },
+        "usage_status": {
+          "enum": [
+            "actual",
+            "mixed",
+            "estimated",
+            "none"
+          ],
+          "title": "Usage Status",
+          "type": "string"
+        },
+        "cache_hits": {
+          "minimum": 0,
+          "title": "Cache Hits",
+          "type": "integer"
+        },
+        "cache_misses": {
+          "minimum": 0,
+          "title": "Cache Misses",
+          "type": "integer"
+        },
+        "baseline": {
+          "enum": [
+            "pure_yasa_default",
+            "single_pass_llm",
+            "yasa_agent_round_0",
+            "yasa_agent_round_n"
+          ],
+          "title": "Baseline",
+          "type": "string"
+        },
+        "rule_bundle_hash": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Rule Bundle Hash"
+        },
+        "playbook_hashes": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Playbook Hashes",
+          "type": "object"
+        },
+        "train": {
+          "$ref": "#/$defs/SplitMetrics"
+        },
+        "holdout": {
+          "$ref": "#/$defs/SplitMetrics"
+        },
+        "overall": {
+          "$ref": "#/$defs/SplitMetrics"
+        },
+        "case_outcomes": {
+          "items": {
+            "$ref": "#/$defs/CaseEvalOutcome"
+          },
+          "title": "Case Outcomes",
+          "type": "array"
+        },
+        "total_tokens": {
+          "minimum": 0,
+          "title": "Total Tokens",
+          "type": "integer"
+        },
+        "llm_calls_used": {
+          "minimum": 0,
+          "title": "Llm Calls Used",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "tokens_by_tier",
+        "usage_status",
+        "cache_hits",
+        "cache_misses",
+        "baseline",
+        "rule_bundle_hash",
+        "playbook_hashes",
+        "train",
+        "holdout",
+        "overall",
+        "case_outcomes",
+        "total_tokens",
+        "llm_calls_used"
+      ],
+      "title": "BaselineResult",
+      "type": "object"
+    },
+    "CaseEvalOutcome": {
+      "additionalProperties": false,
+      "properties": {
+        "case_id": {
+          "title": "Case Id",
+          "type": "string"
+        },
+        "split": {
+          "enum": [
+            "train",
+            "holdout"
+          ],
+          "title": "Split",
+          "type": "string"
+        },
+        "cwe_tag": {
+          "title": "Cwe Tag",
+          "type": "string"
+        },
+        "pre_patch_status": {
+          "enum": [
+            "TP",
+            "FN",
+            "EVAL_ERROR",
+            "BUDGET_SKIPPED"
+          ],
+          "title": "Pre Patch Status",
+          "type": "string"
+        },
+        "post_patch_status": {
+          "enum": [
+            "TN_PATCHED",
+            "POST_PATCH_FP",
+            "EVAL_ERROR",
+            "BUDGET_SKIPPED"
+          ],
+          "title": "Post Patch Status",
+          "type": "string"
+        },
+        "pre_run_status": {
+          "anyOf": [
+            {
+              "enum": [
+                "COMPLETED",
+                "PARTIAL",
+                "TIMED_OUT",
+                "ENGINE_ERROR",
+                "INVALID_OUTPUT",
+                "CONFIG_ERROR"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Pre Run Status"
+        },
+        "post_run_status": {
+          "anyOf": [
+            {
+              "enum": [
+                "COMPLETED",
+                "PARTIAL",
+                "TIMED_OUT",
+                "ENGINE_ERROR",
+                "INVALID_OUTPUT",
+                "CONFIG_ERROR"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Post Run Status"
+        },
+        "matched_pre_finding_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Matched Pre Finding Ids",
+          "type": "array"
+        },
+        "matched_post_finding_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Matched Post Finding Ids",
+          "type": "array"
+        },
+        "tokens_used": {
+          "minimum": 0,
+          "title": "Tokens Used",
+          "type": "integer"
+        },
+        "cache_hits": {
+          "minimum": 0,
+          "title": "Cache Hits",
+          "type": "integer"
+        },
+        "notes": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Notes",
+          "type": "array"
+        }
+      },
+      "required": [
+        "case_id",
+        "split",
+        "cwe_tag",
+        "pre_patch_status",
+        "post_patch_status",
+        "pre_run_status",
+        "post_run_status",
+        "matched_pre_finding_ids",
+        "matched_post_finding_ids",
+        "tokens_used",
+        "cache_hits",
+        "notes"
+      ],
+      "title": "CaseEvalOutcome",
+      "type": "object"
+    },
+    "FailureAttribution": {
+      "additionalProperties": false,
+      "properties": {
+        "case_id": {
+          "title": "Case Id",
+          "type": "string"
+        },
+        "failure_type": {
+          "enum": [
+            "FN",
+            "POST_PATCH_FP"
+          ],
+          "title": "Failure Type",
+          "type": "string"
+        },
+        "category": {
+          "enum": [
+            "MISSING_SOURCE_SINK",
+            "MISSING_SANITIZER",
+            "PLAYBOOK_MISJUDGMENT",
+            "YASA_ENGINE_GAP"
+          ],
+          "title": "Category",
+          "type": "string"
+        },
+        "confidence": {
+          "maximum": 1,
+          "minimum": 0,
+          "title": "Confidence",
+          "type": "number"
+        },
+        "summary": {
+          "title": "Summary",
+          "type": "string"
+        },
+        "suggested_target_artifact": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Suggested Target Artifact"
+        },
+        "suggested_symbol_or_hint": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Suggested Symbol Or Hint"
+        },
+        "deterministic": {
+          "title": "Deterministic",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "case_id",
+        "failure_type",
+        "category",
+        "confidence",
+        "summary",
+        "suggested_target_artifact",
+        "suggested_symbol_or_hint",
+        "deterministic"
+      ],
+      "title": "FailureAttribution",
+      "type": "object"
+    },
+    "RoundRecord": {
+      "additionalProperties": false,
+      "properties": {
+        "tokens_by_tier": {
+          "additionalProperties": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title": "Tokens By Tier",
+          "type": "object"
+        },
+        "usage_status": {
+          "enum": [
+            "actual",
+            "mixed",
+            "estimated",
+            "none"
+          ],
+          "title": "Usage Status",
+          "type": "string"
+        },
+        "cache_hits": {
+          "minimum": 0,
+          "title": "Cache Hits",
+          "type": "integer"
+        },
+        "cache_misses": {
+          "minimum": 0,
+          "title": "Cache Misses",
+          "type": "integer"
+        },
+        "round_index": {
+          "exclusiveMinimum": 0,
+          "title": "Round Index",
+          "type": "integer"
+        },
+        "attributions": {
+          "items": {
+            "$ref": "#/$defs/FailureAttribution"
+          },
+          "title": "Attributions",
+          "type": "array"
+        },
+        "candidate_patch": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ArtifactPatch"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "decision": {
+          "anyOf": [
+            {
+              "enum": [
+                "ACCEPTED",
+                "ROLLED_BACK",
+                "REJECTED_PRECHECK",
+                "NO_CANDIDATE"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Decision"
+        },
+        "decision_reason": {
+          "title": "Decision Reason",
+          "type": "string"
+        },
+        "committed": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Committed"
+        },
+        "before_rule_hash": {
+          "title": "Before Rule Hash",
+          "type": "string"
+        },
+        "after_rule_hash": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "After Rule Hash"
+        },
+        "before_playbook_hashes": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Before Playbook Hashes",
+          "type": "object"
+        },
+        "after_playbook_hashes": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "After Playbook Hashes"
+        },
+        "train_metrics": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SplitMetrics"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "holdout_metrics": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SplitMetrics"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "tokens_used": {
+          "minimum": 0,
+          "title": "Tokens Used",
+          "type": "integer"
+        },
+        "llm_calls_used": {
+          "minimum": 0,
+          "title": "Llm Calls Used",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "tokens_by_tier",
+        "usage_status",
+        "cache_hits",
+        "cache_misses",
+        "round_index",
+        "attributions",
+        "candidate_patch",
+        "decision",
+        "decision_reason",
+        "committed",
+        "before_rule_hash",
+        "after_rule_hash",
+        "before_playbook_hashes",
+        "after_playbook_hashes",
+        "tokens_used",
+        "llm_calls_used"
+      ],
+      "title": "RoundRecord",
+      "type": "object"
+    },
+    "SplitMetrics": {
+      "additionalProperties": false,
+      "properties": {
+        "tokens_by_tier": {
+          "additionalProperties": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title": "Tokens By Tier",
+          "type": "object"
+        },
+        "usage_status": {
+          "enum": [
+            "actual",
+            "mixed",
+            "estimated",
+            "none"
+          ],
+          "title": "Usage Status",
+          "type": "string"
+        },
+        "cache_hits": {
+          "minimum": 0,
+          "title": "Cache Hits",
+          "type": "integer"
+        },
+        "cache_misses": {
+          "minimum": 0,
+          "title": "Cache Misses",
+          "type": "integer"
+        },
+        "total_cases": {
+          "minimum": 0,
+          "title": "Total Cases",
+          "type": "integer"
+        },
+        "tp": {
+          "minimum": 0,
+          "title": "Tp",
+          "type": "integer"
+        },
+        "fn": {
+          "minimum": 0,
+          "title": "Fn",
+          "type": "integer"
+        },
+        "tn_patched": {
+          "minimum": 0,
+          "title": "Tn Patched",
+          "type": "integer"
+        },
+        "post_patch_fp": {
+          "minimum": 0,
+          "title": "Post Patch Fp",
+          "type": "integer"
+        },
+        "eval_error_count": {
+          "minimum": 0,
+          "title": "Eval Error Count",
+          "type": "integer"
+        },
+        "budget_skipped_count": {
+          "minimum": 0,
+          "title": "Budget Skipped Count",
+          "type": "integer"
+        },
+        "recall": {
+          "maximum": 1,
+          "minimum": 0,
+          "title": "Recall",
+          "type": "number"
+        },
+        "precision": {
+          "maximum": 1,
+          "minimum": 0,
+          "title": "Precision",
+          "type": "number"
+        },
+        "post_patch_fp_elimination_rate": {
+          "maximum": 1,
+          "minimum": 0,
+          "title": "Post Patch Fp Elimination Rate",
+          "type": "number"
+        },
+        "f1": {
+          "maximum": 1,
+          "minimum": 0,
+          "title": "F1",
+          "type": "number"
+        },
+        "total_tokens": {
+          "minimum": 0,
+          "title": "Total Tokens",
+          "type": "integer"
+        },
+        "llm_calls_used": {
+          "minimum": 0,
+          "title": "Llm Calls Used",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "tokens_by_tier",
+        "usage_status",
+        "cache_hits",
+        "cache_misses",
+        "total_cases",
+        "tp",
+        "fn",
+        "tn_patched",
+        "post_patch_fp",
+        "eval_error_count",
+        "budget_skipped_count",
+        "recall",
+        "precision",
+        "post_patch_fp_elimination_rate",
+        "f1",
+        "total_tokens",
+        "llm_calls_used"
+      ],
+      "title": "SplitMetrics",
+      "type": "object"
+    },
+    "UpstreamEngineLead": {
+      "additionalProperties": false,
+      "properties": {
+        "lead_id": {
+          "title": "Lead Id",
+          "type": "string"
+        },
+        "case_id": {
+          "title": "Case Id",
+          "type": "string"
+        },
+        "cwe_tag": {
+          "title": "Cwe Tag",
+          "type": "string"
+        },
+        "yasa_version": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Yasa Version"
+        },
+        "gap_type": {
+          "title": "Gap Type",
+          "type": "string"
+        },
+        "summary": {
+          "title": "Summary",
+          "type": "string"
+        },
+        "repro_notes": {
+          "title": "Repro Notes",
+          "type": "string"
+        }
+      },
+      "required": [
+        "lead_id",
+        "case_id",
+        "cwe_tag",
+        "yasa_version",
+        "gap_type",
+        "summary",
+        "repro_notes"
+      ],
+      "title": "UpstreamEngineLead",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "tokens_by_tier": {
+      "additionalProperties": {
+        "minimum": 0,
+        "type": "integer"
+      },
+      "title": "Tokens By Tier",
+      "type": "object"
+    },
+    "usage_status": {
+      "enum": [
+        "actual",
+        "mixed",
+        "estimated",
+        "none"
+      ],
+      "title": "Usage Status",
+      "type": "string"
+    },
+    "cache_hits": {
+      "minimum": 0,
+      "title": "Cache Hits",
+      "type": "integer"
+    },
+    "cache_misses": {
+      "minimum": 0,
+      "title": "Cache Misses",
+      "type": "integer"
+    },
+    "schema_version": {
+      "default": "1.0",
+      "enum": [
+        "1.0-draft",
+        "1.0"
+      ],
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "run_id": {
+      "title": "Run Id",
+      "type": "string"
+    },
+    "created_at": {
+      "format": "date-time",
+      "title": "Created At",
+      "type": "string"
+    },
+    "app_version": {
+      "title": "App Version",
+      "type": "string"
+    },
+    "yasa_version": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Yasa Version"
+    },
+    "dataset_name": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Dataset Name"
+    },
+    "dataset_fingerprint": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Dataset Fingerprint"
+    },
+    "config_fingerprint": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Config Fingerprint"
+    },
+    "run_status": {
+      "anyOf": [
+        {
+          "enum": [
+            "COMPLETED",
+            "PARTIAL",
+            "TIMED_OUT",
+            "ENGINE_ERROR",
+            "INVALID_OUTPUT",
+            "CONFIG_ERROR"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "ABORTED_ERROR",
+          "type": "string"
+        }
+      ],
+      "title": "Run Status"
+    },
+    "total_tokens": {
+      "minimum": 0,
+      "title": "Total Tokens",
+      "type": "integer"
+    },
+    "total_llm_calls": {
+      "minimum": 0,
+      "title": "Total Llm Calls",
+      "type": "integer"
+    },
+    "warnings": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Warnings",
+      "type": "array"
+    },
+    "stop_reason": {
+      "enum": [
+        "MAX_ROUNDS_REACHED",
+        "CONVERGED",
+        "BUDGET_EXHAUSTED",
+        "DRY_RUN_COMPLETE",
+        "CONFIG_ERROR",
+        "ABORTED_ERROR"
+      ],
+      "title": "Stop Reason",
+      "type": "string"
+    },
+    "dry_run": {
+      "title": "Dry Run",
+      "type": "boolean"
+    },
+    "initial_baseline": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/BaselineResult"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "final_baseline": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/BaselineResult"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "rounds": {
+      "items": {
+        "$ref": "#/$defs/RoundRecord"
+      },
+      "title": "Rounds",
+      "type": "array"
+    },
+    "upstream_leads": {
+      "items": {
+        "$ref": "#/$defs/UpstreamEngineLead"
+      },
+      "title": "Upstream Leads",
+      "type": "array"
+    }
+  },
+  "required": [
+    "tokens_by_tier",
+    "usage_status",
+    "cache_hits",
+    "cache_misses",
+    "run_id",
+    "created_at",
+    "app_version",
+    "yasa_version",
+    "dataset_name",
+    "dataset_fingerprint",
+    "config_fingerprint",
+    "run_status",
+    "total_tokens",
+    "total_llm_calls",
+    "warnings",
+    "stop_reason",
+    "dry_run",
+    "rounds",
+    "upstream_leads"
+  ],
+  "title": "EvolutionRunReport",
+  "type": "object"
+}

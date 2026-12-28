@@ -1,0 +1,208 @@
+"""Deterministic source-anchored evidence citation verifier (anti-hallucination guard)."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Collection, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+from ..models import EvidenceCitation
+from ..tools.sandbox import (
+    MAX_SINGLE_FILE_BYTES,
+    SandboxAccessError,
+    normalize_relative_posix,
+    safe_read_file_bytes,
+)
+
+VERIFIER_VERSION = "verifier_v2"
+
+_HARD_PLACEHOLDER_WORDS: frozenset[str] = frozenset(
+    {"", "placeholder", "tbd", "todo", "pending", "待定", "占位"}
+)
+_EMPTYISH_WORDS: frozenset[str] = frozenset({"n/a", "na", "none", "null", "unknown", "无"})
+_ANCHORED_STUB_PHRASE_RE = re.compile(
+    r"^(?:placeholder|tbd|todo|to be determined)"
+    r"(?:\s+(?:text|summary|remediation|value|here|content))?$"
+)
+_SEMANTIC_CHAR_RE = re.compile(r"[A-Za-z0-9\u4e00-\u9fff]")
+
+
+def _normalize_stub_token(text: str) -> str:
+    collapsed = re.sub(r"\s+", " ", text).strip().lower()
+    return re.sub(r"^[\W_]+|[\W_]+$", "", collapsed)
+
+
+def _semantic_char_count(text: str) -> int:
+    return len(_SEMANTIC_CHAR_RE.findall(text))
+
+
+def check_verdict_substance(
+    falsification_summary: str,
+    remediation_suggestion: str,
+    *,
+    status: str,
+) -> list[str]:
+    """Lightweight two-tier anti-placeholder guard without rigid length cutoffs."""
+    failures: list[str] = []
+
+    sum_norm = _normalize_stub_token(falsification_summary)
+    if (
+        sum_norm in _HARD_PLACEHOLDER_WORDS
+        or sum_norm in _EMPTYISH_WORDS
+        or _ANCHORED_STUB_PHRASE_RE.match(sum_norm)
+        or _semantic_char_count(falsification_summary) < 4
+    ):
+        failures.append("falsification_summary rejected as placeholder or non-substantive stub")
+
+    rem_norm = _normalize_stub_token(remediation_suggestion)
+    is_hard_stub = rem_norm in _HARD_PLACEHOLDER_WORDS or bool(
+        _ANCHORED_STUB_PHRASE_RE.match(rem_norm)
+    )
+    if is_hard_stub:
+        failures.append("remediation_suggestion rejected as placeholder stub")
+    elif status != "FALSE_POSITIVE" and (
+        rem_norm in _EMPTYISH_WORDS or _semantic_char_count(remediation_suggestion) < 4
+    ):
+        failures.append(
+            "remediation_suggestion rejected as empty or non-substantive stub for active verdict"
+        )
+
+    return failures
+
+
+@dataclass(frozen=True, slots=True)
+class VerificationResult:
+    passed: bool
+    citations: list[EvidenceCitation]
+    failures: list[str]
+    hallucination_rejected: bool
+
+
+def _normalize_ws(text: str) -> str:
+    return re.sub(r"\s+", " ", text).strip()
+
+
+class EvidenceVerifier:
+    """Verify that cited file paths, 1-based line ranges, and symbols/quotes exist in source."""
+
+    def __init__(self, *, line_tolerance: int = 2) -> None:
+        if line_tolerance < 0:
+            raise ValueError("line_tolerance must be non-negative")
+        self.line_tolerance = line_tolerance
+
+    def _resolve_file(
+        self,
+        rel_path: str,
+        *,
+        root_dir: Path,
+        allowed_files: set[str] | None,
+    ) -> tuple[Path | None, str | None]:
+        cleaned = rel_path.strip().replace("\\", "/")
+        if not cleaned or cleaned.startswith("/") or ".." in Path(cleaned).parts:
+            return None, f"Invalid or out-of-root citation path: '{rel_path}'"
+        if allowed_files is not None and cleaned not in allowed_files:
+            return None, f"Cited file '{cleaned}' is not in the scanned staging manifest"
+        resolved_root = root_dir.resolve()
+        candidate = (resolved_root / cleaned).resolve(strict=False)
+        if not candidate.is_relative_to(resolved_root):
+            return None, f"Cited path '{rel_path}' escapes root directory"
+        if not candidate.is_file():
+            return None, f"Cited file does not exist: '{cleaned}'"
+        return candidate, None
+
+    def _matches_window(self, lines: list[str], start_line: int, end_line: int, quote: str) -> bool:
+        target = quote.strip()
+        if not target:
+            return False
+
+        lo = max(1, start_line - self.line_tolerance)
+        hi = min(len(lines), end_line + self.line_tolerance)
+        window_text = "\n".join(lines[lo - 1 : hi])
+
+        if target in window_text:
+            return True
+
+        norm_target = _normalize_ws(target)
+        norm_window = _normalize_ws(window_text)
+        if norm_target and norm_target in norm_window:
+            return True
+
+        return False
+
+    def verify(
+        self,
+        citations: Sequence[EvidenceCitation],
+        *,
+        root_dir: Path,
+        allowed_files: Collection[str] | None = None,
+        require_non_empty: bool = False,
+    ) -> VerificationResult:
+        """Deterministically check all citations against real source files under root_dir."""
+        if not citations:
+            if require_non_empty:
+                return VerificationResult(
+                    passed=False,
+                    citations=[],
+                    failures=["HIGH_CONFIDENCE verdict must include at least one source citation"],
+                    hallucination_rejected=True,
+                )
+            return VerificationResult(
+                passed=True,
+                citations=[],
+                failures=[],
+                hallucination_rejected=False,
+            )
+
+        file_cache: dict[str, list[str]] = {}
+        verified_list: list[EvidenceCitation] = []
+        failures: list[str] = []
+
+        for idx, citation in enumerate(citations):
+            try:
+                norm_path = normalize_relative_posix(citation.file_path)
+                if norm_path not in file_cache:
+                    raw = safe_read_file_bytes(
+                        root_dir,
+                        norm_path,
+                        allowed_files=allowed_files,
+                        max_bytes=MAX_SINGLE_FILE_BYTES,
+                        reject_binary=True,
+                    )
+                    file_cache[norm_path] = raw.decode("utf-8", errors="replace").splitlines()
+            except SandboxAccessError as exc:
+                failures.append(f"citation[{idx}]: {exc.status_code}: {exc}")
+                verified_list.append(citation.model_copy(update={"verified": False}))
+                continue
+
+            lines = file_cache[norm_path]
+            total_lines = len(lines)
+
+            if citation.start_line > total_lines or citation.end_line > total_lines:
+                failures.append(
+                    f"citation[{idx}]: line range {citation.start_line}-{citation.end_line} "
+                    f"exceeds file '{citation.file_path}' length ({total_lines} lines)"
+                )
+                verified_list.append(citation.model_copy(update={"verified": False}))
+                continue
+
+            if not self._matches_window(
+                lines, citation.start_line, citation.end_line, citation.symbol_or_quote
+            ):
+                failures.append(
+                    f"citation[{idx}]: symbol/quote '{citation.symbol_or_quote}' not found "
+                    f"within {citation.file_path}:{citation.start_line}-{citation.end_line} "
+                    f"(±{self.line_tolerance} lines)"
+                )
+                verified_list.append(citation.model_copy(update={"verified": False}))
+                continue
+
+            verified_list.append(citation.model_copy(update={"verified": True}))
+
+        passed = not failures
+        return VerificationResult(
+            passed=passed,
+            citations=verified_list,
+            failures=failures,
+            hallucination_rejected=not passed,
+        )

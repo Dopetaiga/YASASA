@@ -1,0 +1,532 @@
+{
+  "$defs": {
+    "BaselineResult": {
+      "additionalProperties": false,
+      "properties": {
+        "tokens_by_tier": {
+          "additionalProperties": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title": "Tokens By Tier",
+          "type": "object"
+        },
+        "usage_status": {
+          "enum": [
+            "actual",
+            "mixed",
+            "estimated",
+            "none"
+          ],
+          "title": "Usage Status",
+          "type": "string"
+        },
+        "cache_hits": {
+          "minimum": 0,
+          "title": "Cache Hits",
+          "type": "integer"
+        },
+        "cache_misses": {
+          "minimum": 0,
+          "title": "Cache Misses",
+          "type": "integer"
+        },
+        "baseline": {
+          "enum": [
+            "pure_yasa_default",
+            "single_pass_llm",
+            "yasa_agent_round_0",
+            "yasa_agent_round_n",
+            "yasa_single_shot",
+            "yasa_agent_locator"
+          ],
+          "title": "Baseline",
+          "type": "string"
+        },
+        "rule_bundle_hash": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Rule Bundle Hash"
+        },
+        "playbook_hashes": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Playbook Hashes",
+          "type": "object"
+        },
+        "train": {
+          "$ref": "#/$defs/SplitMetrics"
+        },
+        "holdout": {
+          "$ref": "#/$defs/SplitMetrics"
+        },
+        "overall": {
+          "$ref": "#/$defs/SplitMetrics"
+        },
+        "case_outcomes": {
+          "items": {
+            "$ref": "#/$defs/CaseEvalOutcome"
+          },
+          "title": "Case Outcomes",
+          "type": "array"
+        },
+        "total_tokens": {
+          "minimum": 0,
+          "title": "Total Tokens",
+          "type": "integer"
+        },
+        "llm_calls_used": {
+          "minimum": 0,
+          "title": "Llm Calls Used",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "tokens_by_tier",
+        "usage_status",
+        "cache_hits",
+        "cache_misses",
+        "baseline",
+        "rule_bundle_hash",
+        "playbook_hashes",
+        "train",
+        "holdout",
+        "overall",
+        "case_outcomes",
+        "total_tokens",
+        "llm_calls_used"
+      ],
+      "title": "BaselineResult",
+      "type": "object"
+    },
+    "CaseEvalOutcome": {
+      "additionalProperties": false,
+      "properties": {
+        "case_id": {
+          "title": "Case Id",
+          "type": "string"
+        },
+        "split": {
+          "enum": [
+            "train",
+            "holdout"
+          ],
+          "title": "Split",
+          "type": "string"
+        },
+        "cwe_tag": {
+          "title": "Cwe Tag",
+          "type": "string"
+        },
+        "pre_patch_status": {
+          "enum": [
+            "TP",
+            "FN",
+            "EVAL_ERROR",
+            "BUDGET_SKIPPED"
+          ],
+          "title": "Pre Patch Status",
+          "type": "string"
+        },
+        "post_patch_status": {
+          "enum": [
+            "TN_PATCHED",
+            "POST_PATCH_FP",
+            "EVAL_ERROR",
+            "BUDGET_SKIPPED"
+          ],
+          "title": "Post Patch Status",
+          "type": "string"
+        },
+        "pre_run_status": {
+          "anyOf": [
+            {
+              "enum": [
+                "COMPLETED",
+                "PARTIAL",
+                "TIMED_OUT",
+                "ENGINE_ERROR",
+                "INVALID_OUTPUT",
+                "CONFIG_ERROR"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Pre Run Status"
+        },
+        "post_run_status": {
+          "anyOf": [
+            {
+              "enum": [
+                "COMPLETED",
+                "PARTIAL",
+                "TIMED_OUT",
+                "ENGINE_ERROR",
+                "INVALID_OUTPUT",
+                "CONFIG_ERROR"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Post Run Status"
+        },
+        "matched_pre_finding_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Matched Pre Finding Ids",
+          "type": "array"
+        },
+        "matched_post_finding_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Matched Post Finding Ids",
+          "type": "array"
+        },
+        "tokens_used": {
+          "minimum": 0,
+          "title": "Tokens Used",
+          "type": "integer"
+        },
+        "cache_hits": {
+          "minimum": 0,
+          "title": "Cache Hits",
+          "type": "integer"
+        },
+        "notes": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Notes",
+          "type": "array"
+        },
+        "language": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Language"
+        }
+      },
+      "required": [
+        "case_id",
+        "split",
+        "cwe_tag",
+        "pre_patch_status",
+        "post_patch_status",
+        "pre_run_status",
+        "post_run_status",
+        "matched_pre_finding_ids",
+        "matched_post_finding_ids",
+        "tokens_used",
+        "cache_hits",
+        "notes"
+      ],
+      "title": "CaseEvalOutcome",
+      "type": "object"
+    },
+    "SplitMetrics": {
+      "additionalProperties": false,
+      "properties": {
+        "tokens_by_tier": {
+          "additionalProperties": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title": "Tokens By Tier",
+          "type": "object"
+        },
+        "usage_status": {
+          "enum": [
+            "actual",
+            "mixed",
+            "estimated",
+            "none"
+          ],
+          "title": "Usage Status",
+          "type": "string"
+        },
+        "cache_hits": {
+          "minimum": 0,
+          "title": "Cache Hits",
+          "type": "integer"
+        },
+        "cache_misses": {
+          "minimum": 0,
+          "title": "Cache Misses",
+          "type": "integer"
+        },
+        "total_cases": {
+          "minimum": 0,
+          "title": "Total Cases",
+          "type": "integer"
+        },
+        "tp": {
+          "minimum": 0,
+          "title": "Tp",
+          "type": "integer"
+        },
+        "fn": {
+          "minimum": 0,
+          "title": "Fn",
+          "type": "integer"
+        },
+        "tn_patched": {
+          "minimum": 0,
+          "title": "Tn Patched",
+          "type": "integer"
+        },
+        "post_patch_fp": {
+          "minimum": 0,
+          "title": "Post Patch Fp",
+          "type": "integer"
+        },
+        "eval_error_count": {
+          "minimum": 0,
+          "title": "Eval Error Count",
+          "type": "integer"
+        },
+        "budget_skipped_count": {
+          "minimum": 0,
+          "title": "Budget Skipped Count",
+          "type": "integer"
+        },
+        "recall": {
+          "maximum": 1,
+          "minimum": 0,
+          "title": "Recall",
+          "type": "number"
+        },
+        "precision": {
+          "maximum": 1,
+          "minimum": 0,
+          "title": "Precision",
+          "type": "number"
+        },
+        "post_patch_fp_elimination_rate": {
+          "maximum": 1,
+          "minimum": 0,
+          "title": "Post Patch Fp Elimination Rate",
+          "type": "number"
+        },
+        "f1": {
+          "maximum": 1,
+          "minimum": 0,
+          "title": "F1",
+          "type": "number"
+        },
+        "total_tokens": {
+          "minimum": 0,
+          "title": "Total Tokens",
+          "type": "integer"
+        },
+        "llm_calls_used": {
+          "minimum": 0,
+          "title": "Llm Calls Used",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "tokens_by_tier",
+        "usage_status",
+        "cache_hits",
+        "cache_misses",
+        "total_cases",
+        "tp",
+        "fn",
+        "tn_patched",
+        "post_patch_fp",
+        "eval_error_count",
+        "budget_skipped_count",
+        "recall",
+        "precision",
+        "post_patch_fp_elimination_rate",
+        "f1",
+        "total_tokens",
+        "llm_calls_used"
+      ],
+      "title": "SplitMetrics",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "tokens_by_tier": {
+      "additionalProperties": {
+        "minimum": 0,
+        "type": "integer"
+      },
+      "title": "Tokens By Tier",
+      "type": "object"
+    },
+    "usage_status": {
+      "enum": [
+        "actual",
+        "mixed",
+        "estimated",
+        "none"
+      ],
+      "title": "Usage Status",
+      "type": "string"
+    },
+    "cache_hits": {
+      "minimum": 0,
+      "title": "Cache Hits",
+      "type": "integer"
+    },
+    "cache_misses": {
+      "minimum": 0,
+      "title": "Cache Misses",
+      "type": "integer"
+    },
+    "schema_version": {
+      "default": "1.1",
+      "enum": [
+        "1.1",
+        "1.1-draft"
+      ],
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "run_id": {
+      "title": "Run Id",
+      "type": "string"
+    },
+    "created_at": {
+      "format": "date-time",
+      "title": "Created At",
+      "type": "string"
+    },
+    "app_version": {
+      "title": "App Version",
+      "type": "string"
+    },
+    "yasa_version": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Yasa Version"
+    },
+    "dataset_name": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Dataset Name"
+    },
+    "dataset_fingerprint": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Dataset Fingerprint"
+    },
+    "config_fingerprint": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Config Fingerprint"
+    },
+    "run_status": {
+      "anyOf": [
+        {
+          "enum": [
+            "COMPLETED",
+            "PARTIAL",
+            "TIMED_OUT",
+            "ENGINE_ERROR",
+            "INVALID_OUTPUT",
+            "CONFIG_ERROR"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "ABORTED_ERROR",
+          "type": "string"
+        }
+      ],
+      "title": "Run Status"
+    },
+    "total_tokens": {
+      "minimum": 0,
+      "title": "Total Tokens",
+      "type": "integer"
+    },
+    "total_llm_calls": {
+      "minimum": 0,
+      "title": "Total Llm Calls",
+      "type": "integer"
+    },
+    "warnings": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Warnings",
+      "type": "array"
+    },
+    "baselines": {
+      "items": {
+        "$ref": "#/$defs/BaselineResult"
+      },
+      "title": "Baselines",
+      "type": "array"
+    }
+  },
+  "required": [
+    "tokens_by_tier",
+    "usage_status",
+    "cache_hits",
+    "cache_misses",
+    "run_id",
+    "created_at",
+    "app_version",
+    "yasa_version",
+    "dataset_name",
+    "dataset_fingerprint",
+    "config_fingerprint",
+    "run_status",
+    "total_tokens",
+    "total_llm_calls",
+    "warnings",
+    "baselines"
+  ],
+  "title": "EvalReport",
+  "type": "object"
+}

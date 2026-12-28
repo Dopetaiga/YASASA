@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<title>YASA 审计报告</title>
+<style>
+  body { margin: auto; max-width: 64rem; padding: 1.5rem; color: #183247;
+         background: #f4f7f9; font: 1rem/1.65 system-ui, sans-serif; overflow-wrap: anywhere }
+  h1, h2, h3, h4 { line-height: 1.35 }
+  h2 { margin-top: 2rem }
+  h3, h4 { margin: .5rem 0 }
+  article, details, dl, aside { padding: 1rem; background: white; margin: .75rem 0;
+                                border: 1px solid #cad7df; border-radius: .4rem }
+  aside { color: #772d10; background: #fff2d6; border: 2px solid #b9501e }
+  article { border-left: .3rem solid #126d71 }
+  summary { cursor: pointer; font-weight: bold }
+  dl { display: grid; grid-template-columns: minmax(10rem, 38%) 1fr; gap: .3rem 1rem }
+  dt { color: #425e70 }
+  dd { margin: 0; font-variant-numeric: tabular-nums }
+  pre { background: #eef3f6; padding: .75rem; white-space: pre-wrap }
+  small { color: #425e70 }
+  @media (max-width: 36rem) {
+    body { padding: .75rem } dl { display: block } dd { margin-bottom: .65rem }
+  }
+</style>
+</head>
+<body>
+{% macro rows(values) -%}
+{% if values %}
+<dl>
+{% for key, value in values.items() %}
+  <dt>{{ key }}</dt><dd>{{ display(value) }}</dd>
+{% endfor %}
+</dl>
+{% else %}<p>暂无记录</p>{% endif %}
+{% endmacro %}
+{% macro card(v) -%}
+{% set f = view.findings.get(v.finding_id) %}
+{% set slice = view.slices.get(v.finding_id) %}
+<article>
+  <h3>{{ v.finding_id }} · 置信度 {{ display(v.confidence) }}</h3>
+  <small>模型 {{ display(v.model_used) }} · 引用验真 {{ v.verification_status }}</small>
+  {% if v.error_reason %}<p>错误原因 error_reason：{{ v.error_reason }}</p>{% endif %}
+  {% if v.falsification_summary %}<p>反证摘要：{{ v.falsification_summary }}</p>{% endif %}
+  {% if f %}
+  <p>规则 {{ f.rule_name }} · {{ f.checker_id }} · {{ f.cwe_tag }}</p>
+  <p>入口 {{ f.entrypoint_file }} · {{ f.entrypoint_func }} {{ f.entrypoint_attr }}
+     → 终点 {{ f.sink_file }}:{{ f.sink_line }}</p>
+  <h4>轨迹跳点</h4>
+  <ol>
+    {% for hop in f.hops %}
+    <li>{{ hop.role }} · {{ hop.file_path }}:{{ hop.start_line }}-{{ hop.end_line }}
+      <pre><code>{{ hop.snippet }}</code></pre></li>
+    {% endfor %}
+  </ol>
+  {% endif %}
+  {% if slice %}<p>切片模式 {{ slice.fallback_mode }} · 已截断 {{ display(slice.truncated) }}</p>{% endif %}
+  {% if v.evidence or v.status == high %}
+  <h4>源码引用</h4>
+  {% for citation in v.evidence %}
+  <p>{{ citation.file_path }}:{{ citation.start_line }}-{{ citation.end_line }}
+     · verified={{ citation.verified|string|lower }} · {{ citation.reason }}</p>
+  <pre><code>{{ citation.symbol_or_quote }}</code></pre>
+  {% else %}<p>未提供引用</p>{% endfor %}
+  {% endif %}
+  {% if v.checklist or v.status == high %}
+  <h4>2 分钟是非核对清单</h4>
+  <ul>
+  {% for check in v.checklist %}
+    <li>{{ check.question }}（{{ check.file_path }}:{{ check.line }}，存在问题时预期 {{ check.expected_if_vulnerable }}）</li>
+  {% else %}<li>未提供核对项，须人工复核。</li>{% endfor %}
+  </ul>
+  {% endif %}
+  {% if v.remediation_suggestion %}<h4>修改建议</h4><p>{{ v.remediation_suggestion }}</p>{% endif %}
+  {% if view.advisory_links.get(v.finding_id) %}
+  <p><strong>社区披露草稿</strong>：<code>{{ view.advisory_links.get(v.finding_id) }}</code></p>
+  {% endif %}
+  {% if v.investigation_trace is defined and v.investigation_trace %}
+  <details><summary>有界只读取证轨迹（{{ v.investigation_trace|length }} 步，仅元数据）</summary>
+    <ul>
+    {% for step in v.investigation_trace %}
+      <li>Step {{ step.step_index }} · <code>{{ step.tool_name }}</code> · {{ step.status_code }} (items={{ step.item_count }}, {{ step.elapsed_ms }}ms){% if step.target_path %} · {{ step.target_path }}{% if step.line_range %}:{{ step.line_range[0] }}-{{ step.line_range[1] }}{% endif %}{% endif %}{% if step.symbol %} · symbol={{ step.symbol }}{% endif %}</li>
+    {% endfor %}
+    </ul>
+  </details>
+  {% endif %}
+</article>
+{% endmacro %}
+<main>
+  <h1>YASA 审计报告</h1>
+  <h2>执行摘要</h2>
+  {% if view.alerts %}
+  <aside role="alert">
+    <strong>⚠ 覆盖与异常警示</strong> {{ warning_note }}
+    <ul>{% for alert in view.alerts %}<li>{{ alert }}</li>{% endfor %}</ul>
+  </aside>
+  {% endif %}
+  {{ rows(view.summary) }}
+  <h2>高置信条目 · {{ high }}（{{ view.groups[high]|length }}）</h2>
+  <p>{{ review_note }}</p>
+  {% for v in view.groups[high] %}{{ card(v) }}{% endfor %}
+  <h2>其他条目明细</h2>
+  {% if view.groups[review] %}
+  <h3>{{ review }}（{{ view.groups[review]|length }}）</h3>
+  {% for v in view.groups[review] %}{{ card(v) }}{% endfor %}
+  {% endif %}
+  {% for status in secondary if view.groups[status] %}
+  <details><summary>{{ status }}（{{ view.groups[status]|length }}）</summary>
+    {% for v in view.groups[status] %}{{ card(v) }}{% endfor %}
+  </details>
+  {% endfor %}
+  <h2>扫描覆盖与遥测账单</h2>
+  {{ rows(view.coverage) }}
+  {% if view.log %}<h3>诊断日志摘要</h3><pre>{{ view.log }}</pre>{% endif %}
+  <h3>阶段耗时 stage_timings_ms（毫秒）</h3>
+  {{ rows(view.timings) }}
+  <h3>分层 Token 消耗 tokens_by_tier</h3>
+  {{ rows(view.tokens) }}
+  {{ rows(view.billing) }}
+</main>
+</body>
+</html>

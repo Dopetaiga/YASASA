@@ -1,0 +1,1011 @@
+"""Deterministic pure-Python read-only code investigation tools & OpenAI tools dispatcher."""
+
+from __future__ import annotations
+
+import ast
+import json
+import re
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from ..jsts_lexer import (
+    find_jsts_symbol_definitions,
+    is_jsts_path,
+    resolve_jsts_import_candidates,
+)
+from ..models import ToolTraceStep
+from .sandbox import (
+    MAX_TOOL_OUTPUT_CHARS,
+    SandboxAccessError,
+    StagingFileSandbox,
+    normalize_relative_posix,
+)
+
+MAX_READ_LINES = 120
+MAX_REFERENCE_HITS = 20
+MAX_SEARCH_HITS = 20
+MAX_SEARCH_QUERY_LEN = 128
+MIN_SEARCH_QUERY_LEN = 2
+MAX_SEARCH_SNIPPET_CHARS = 200
+MAX_LIST_FILES = 50
+MAX_AST_DEPTH = 64
+MAX_AST_NODES = 10_000
+MAX_SYMBOL_LEN = 128
+MAX_TOOL_CALLS_PER_TURN = 8
+
+_SYMBOL_RE = re.compile(r"^[A-Za-z_$][A-Za-z0-9_.$]*$")
+_READONLY_TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        "read_file_lines",
+        "read_symbol_definition",
+        "find_references",
+        "list_repo_files",
+        "search_code",
+    }
+)
+
+
+def _validate_literal_query(raw: object) -> str:
+    if not isinstance(raw, str):
+        raise SandboxAccessError("INVALID_ARGUMENT", "query must be a string")
+    if "\x00" in raw or "\n" in raw or "\r" in raw:
+        raise SandboxAccessError(
+            "INVALID_ARGUMENT", "query must be a single-line string without NUL bytes"
+        )
+    cleaned = raw.strip()
+    if len(cleaned) < MIN_SEARCH_QUERY_LEN or len(cleaned) > MAX_SEARCH_QUERY_LEN:
+        raise SandboxAccessError(
+            "INVALID_ARGUMENT",
+            f"query length must be between {MIN_SEARCH_QUERY_LEN} and {MAX_SEARCH_QUERY_LEN}",
+        )
+    return cleaned
+
+
+def _validate_glob_pattern(raw: object) -> str:
+    if raw is None:
+        return "*"
+    if not isinstance(raw, str):
+        raise SandboxAccessError("INVALID_ARGUMENT", "path_glob must be a string or null")
+    cleaned = raw.strip() or "*"
+    if (
+        "\x00" in cleaned
+        or "\\" in cleaned
+        or cleaned.startswith("/")
+        or ".." in cleaned.split("/")
+    ):
+        raise SandboxAccessError("DENIED_POLICY", "Invalid or escaping path_glob rejected")
+    return cleaned
+
+
+def _validate_symbol(raw: object) -> str:
+    if not isinstance(raw, str):
+        raise SandboxAccessError("INVALID_ARGUMENT", "symbol must be a string")
+    sym = raw.strip()
+    if not sym or len(sym) > MAX_SYMBOL_LEN or not _SYMBOL_RE.fullmatch(sym):
+        raise SandboxAccessError(
+            "INVALID_ARGUMENT",
+            "symbol must be a valid identifier or dotted name (<= 128 chars)",
+        )
+    return sym
+
+
+def _validate_int(raw: object, name: str, *, minimum: int = 1, maximum: int | None = None) -> int:
+    if type(raw) is not int:
+        raise SandboxAccessError("INVALID_ARGUMENT", f"{name} must be an integer")
+    if raw < minimum or (maximum is not None and raw > maximum):
+        raise SandboxAccessError("INVALID_ARGUMENT", f"{name} out of allowed range")
+    return raw
+
+
+def _format_numbered(lines: list[str], start_line: int, end_line: int) -> str:
+    out = [f"L{ln:04d}: {lines[ln - 1]}" for ln in range(start_line, end_line + 1)]
+    return "\n".join(out)
+
+
+def _iter_ast_nodes(tree: ast.AST, *, deadline: float) -> list[ast.AST]:
+    """Explicit-stack iterative AST walk bounded by depth, node count, and cooperative deadline."""
+    nodes: list[ast.AST] = []
+    stack: list[tuple[ast.AST, int]] = [(tree, 0)]
+    while stack:
+        StagingFileSandbox.check_deadline(deadline)
+        node, depth = stack.pop()
+        if depth > MAX_AST_DEPTH:
+            raise SandboxAccessError("AST_LIMIT_EXCEEDED", "AST depth limit exceeded")
+        nodes.append(node)
+        if len(nodes) > MAX_AST_NODES:
+            raise SandboxAccessError("AST_LIMIT_EXCEEDED", "AST node count limit exceeded")
+        children = list(ast.iter_child_nodes(node))
+        for child in reversed(children):
+            stack.append((child, depth + 1))
+    return nodes
+
+
+def _parse_ast_safe(source: str, filename: str) -> ast.Module | None:
+    try:
+        return ast.parse(source, filename=filename)
+    except (SyntaxError, RecursionError, ValueError):
+        return None
+
+
+def _node_span(node: ast.AST) -> tuple[int, int]:
+    start = getattr(node, "lineno", 1)
+    decs = getattr(node, "decorator_list", None)
+    if isinstance(decs, list) and decs:
+        start = min(start, *(getattr(d, "lineno", start) for d in decs))
+    end = getattr(node, "end_lineno", None) or start
+    return max(1, int(start)), max(int(start), int(end))
+
+
+def _find_definitions_in_module(
+    tree: ast.Module,
+    target_names: set[str],
+    *,
+    deadline: float,
+) -> list[tuple[str, int, int]]:
+    """Find FunctionDef, AsyncFunctionDef, ClassDef, or top-level Assign/AnnAssign definitions."""
+    hits: list[tuple[str, int, int]] = []
+    seen: set[tuple[int, int]] = set()
+
+    # Check top-level assignments first (constants / allowlists like ALLOWED_HOSTS = {...})
+    for stmt in tree.body:
+        StagingFileSandbox.check_deadline(deadline)
+        if isinstance(stmt, ast.Assign):
+            for tgt in stmt.targets:
+                if isinstance(tgt, ast.Name) and tgt.id in target_names:
+                    span = _node_span(stmt)
+                    if span not in seen:
+                        seen.add(span)
+                        hits.append((tgt.id, span[0], span[1]))
+        elif isinstance(stmt, ast.AnnAssign):
+            if isinstance(stmt.target, ast.Name) and stmt.target.id in target_names:
+                span = _node_span(stmt)
+                if span not in seen:
+                    seen.add(span)
+                    hits.append((stmt.target.id, span[0], span[1]))
+
+    # Iterative walk for functions, async functions, and classes
+    for node in _iter_ast_nodes(tree, deadline=deadline):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if node.name in target_names:
+                span = _node_span(node)
+                if span not in seen:
+                    seen.add(span)
+                    hits.append((node.name, span[0], span[1]))
+    return hits
+
+
+def _resolve_import_candidates(
+    tree: ast.Module,
+    symbol: str,
+    origin_rel_path: str,
+    accessible_files: frozenset[str],
+) -> list[tuple[str, str]]:
+    """Resolve `import` / `from ... import ...` in origin_rel_path to (rel_file, target_name)."""
+    parts = symbol.split(".")
+    head = parts[0]
+    tail = parts[-1]
+    origin_dir_parts = origin_rel_path.split("/")[:-1]
+
+    candidates: list[tuple[str, str]] = []
+
+    def _module_to_files(mod_name: str, level: int) -> list[str]:
+        base: list[str] = []
+        if level > 0:
+            up = level - 1
+            if up <= len(origin_dir_parts):
+                base = origin_dir_parts[: len(origin_dir_parts) - up]
+        mod_parts = [p for p in mod_name.split(".") if p] if mod_name else []
+        rel_variants: list[list[str]] = []
+        if base:
+            rel_variants.append([*base, *mod_parts])
+        if mod_parts:
+            rel_variants.append(mod_parts)
+            # Also handle common src/ or app/ sibling module imports when scanned from repo root
+            if origin_dir_parts:
+                rel_variants.append([*origin_dir_parts, *mod_parts])
+
+        found: list[str] = []
+        for variant in rel_variants:
+            if not variant:
+                continue
+            joined = "/".join(variant)
+            for cand in (f"{joined}.py", f"{joined}/__init__.py"):
+                if cand in accessible_files and cand not in found:
+                    found.append(cand)
+        return found
+
+    for stmt in tree.body:
+        if isinstance(stmt, ast.ImportFrom):
+            for alias in stmt.names:
+                local_name = alias.asname or alias.name
+                if local_name in {symbol, head}:
+                    target_sym = alias.name if local_name == symbol else tail
+                    for fpath in _module_to_files(stmt.module or "", stmt.level):
+                        item = (fpath, target_sym)
+                        if item not in candidates:
+                            candidates.append(item)
+                    # Also handle `from pkg import submod` where submod is a .py file
+                    submod_name = f"{stmt.module}.{alias.name}" if stmt.module else alias.name
+                    for fpath in _module_to_files(submod_name, stmt.level):
+                        item = (fpath, tail)
+                        if item not in candidates:
+                            candidates.append(item)
+        elif isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                local_name = alias.asname or alias.name
+                if local_name == head or alias.name == head:
+                    for fpath in _module_to_files(alias.name, 0):
+                        item = (fpath, tail)
+                        if item not in candidates:
+                            candidates.append(item)
+    return candidates
+
+
+def get_openai_tool_schemas(
+    *,
+    include_readonly: bool = True,
+    include_locator: bool = False,
+    include_submit: bool = True,
+) -> list[dict[str, Any]]:
+    """Return standard OpenAI Chat Completions `tools` definitions."""
+    readonly_tools: list[dict[str, Any]] = [
+        {
+            "type": "function",
+            "function": {
+                "name": "read_file_lines",
+                "description": (
+                    "Read a 1-based inclusive line range (max 120 lines) from an authorized "
+                    "Python or JS/TS file inside the staging directory. Returned lines carry "
+                    "L0001: prefixes for reading only; omit prefixes in citations."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "file_path": {
+                            "type": "string",
+                            "description": "Relative POSIX path of the authorized source file.",
+                        },
+                        "start_line": {"type": "integer", "minimum": 1},
+                        "end_line": {"type": "integer", "minimum": 1},
+                    },
+                    "required": ["file_path", "start_line", "end_line"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "read_symbol_definition",
+                "description": (
+                    "Look up a Python or JS/TS function, class, or module-level constant "
+                    "definition using static analysis (resolving local imports when file_path "
+                    "is provided)."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "symbol": {
+                            "type": "string",
+                            "description": "Valid identifier or dotted symbol name.",
+                        },
+                        "file_path": {
+                            "type": ["string", "null"],
+                            "description": "Optional relative POSIX path where the symbol is used.",
+                        },
+                    },
+                    "required": ["symbol"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "find_references",
+                "description": (
+                    "Find up to 20 deterministic word-boundary references to a valid identifier "
+                    "across authorized Python or JS/TS repository files."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "symbol": {"type": "string"},
+                        "subdir": {"type": ["string", "null"]},
+                        "max_hits": {"type": "integer", "minimum": 1, "maximum": 20},
+                    },
+                    "required": ["symbol"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "list_repo_files",
+                "description": (
+                    "List up to 50 authorized source file paths in sorted order inside the staging "
+                    "directory."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "subdir": {"type": ["string", "null"]},
+                        "pattern": {"type": ["string", "null"]},
+                        "max_files": {"type": "integer", "minimum": 1, "maximum": 50},
+                    },
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "search_code",
+                "description": (
+                    "Search authorized Python or JS/TS files using exact literal substring "
+                    "matching (no regex) for routes, decorators, call snippets, or config keys. "
+                    "Returns up to 20 sorted matches with relative path and 1-based line numbers."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "minLength": 2,
+                            "maxLength": 128,
+                            "description": "Single-line literal substring to search for.",
+                        },
+                        "path_glob": {
+                            "type": ["string", "null"],
+                            "description": "Optional relative glob filter (default '*').",
+                        },
+                        "case_sensitive": {
+                            "type": "boolean",
+                            "description": "Whether substring matching is case-sensitive.",
+                        },
+                        "max_hits": {"type": "integer", "minimum": 1, "maximum": 20},
+                    },
+                    "required": ["query"],
+                },
+            },
+        },
+    ]
+
+    if include_readonly and include_locator:
+        readonly_tools.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": "locate_code_context",
+                    "description": (
+                        "Delegate a broad cross-file semantic code lookup (e.g., finding auth "
+                        "middleware, sanitizers, or entrypoints) to a bounded fast-tier locator "
+                        "sub-agent. Returned snippets are re-sliced from ground-truth files by the "
+                        "kernel with L0001: prefixes for reading only (omit prefixes in citations)."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {
+                            "question": {
+                                "type": "string",
+                                "minLength": 3,
+                                "maxLength": 500,
+                                "description": "Specific code location question to answer.",
+                            },
+                            "seed_paths": {
+                                "type": ["array", "null"],
+                                "items": {"type": "string"},
+                                "maxItems": 8,
+                                "description": "Optional authorized relative paths to start from.",
+                            },
+                            "max_snippets": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 4,
+                            },
+                        },
+                        "required": ["question"],
+                    },
+                },
+            }
+        )
+
+    out: list[dict[str, Any]] = list(readonly_tools) if include_readonly else []
+    if include_submit:
+        from ..pipeline.schemas import CriticResponse
+
+        submit_schema = CriticResponse.model_json_schema()
+        out.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": "submit_verdict",
+                    "description": (
+                        "Submit the final falsification-first static security verdict with "
+                        "source-anchored evidence citations, 2-minute checklist, and defensive "
+                        "remediation suggestion."
+                    ),
+                    "parameters": submit_schema,
+                },
+            }
+        )
+    return out
+
+
+@dataclass(frozen=True, slots=True)
+class ToolDispatchOutcome:
+    tool_call_id: str
+    tool_name: str
+    observation_json: str
+    trace_step: ToolTraceStep
+
+
+class TurnProtocolError(ValueError):
+    """Raised when a model turn violates bounded tool-calling protocol constraints."""
+
+
+class ToolDispatcher:
+    """Executes bounded read-only tools with deduplication, redaction, and metadata-only tracing."""
+
+    def __init__(
+        self,
+        sandbox: StagingFileSandbox,
+        *,
+        redact_text: Callable[[str], str] | None = None,
+        deduplicate: bool = True,
+    ) -> None:
+        self.sandbox = sandbox
+        self._redact = redact_text or (lambda text: text)
+        self._deduplicate = deduplicate
+        self._seen_calls: set[tuple[str, str]] = set()
+
+    @staticmethod
+    def validate_turn_calls(raw_calls: Sequence[Mapping[str, Any]]) -> list[tuple[str, str, dict]]:
+        """Atomically validate a model turn's tool_calls before executing any tool."""
+        if not raw_calls:
+            return []
+        if len(raw_calls) > MAX_TOOL_CALLS_PER_TURN:
+            raise TurnProtocolError(
+                f"Turn requested {len(raw_calls)} tool calls (max {MAX_TOOL_CALLS_PER_TURN})"
+            )
+
+        parsed: list[tuple[str, str, dict[str, Any]]] = []
+        seen_ids: set[str] = set()
+        has_submit = False
+        has_readonly = False
+
+        for item in raw_calls:
+            call_id = item.get("id")
+            if not isinstance(call_id, str) or not call_id.strip():
+                raise TurnProtocolError("Tool call missing valid string id")
+            if call_id in seen_ids:
+                raise TurnProtocolError(f"Duplicate tool_call_id in turn: {call_id}")
+            seen_ids.add(call_id)
+
+            fn = item.get("function")
+            if not isinstance(fn, Mapping):
+                raise TurnProtocolError("Tool call missing function object")
+            name = fn.get("name")
+            if not isinstance(name, str) or name not in (*_READONLY_TOOL_NAMES, "submit_verdict"):
+                raise TurnProtocolError(f"Unknown or forbidden tool name: {name!r}")
+
+            raw_args = fn.get("arguments", "{}")
+            if isinstance(raw_args, Mapping):
+                args_dict = dict(raw_args)
+            elif isinstance(raw_args, str):
+                try:
+                    loaded = json.loads(raw_args or "{}")
+                except json.JSONDecodeError as exc:
+                    raise TurnProtocolError(f"Malformed JSON tool arguments: {exc}") from None
+                if not isinstance(loaded, dict):
+                    raise TurnProtocolError("Tool arguments JSON must decode to an object")
+                args_dict = loaded
+            else:
+                raise TurnProtocolError("Tool arguments must be a JSON string or object")
+
+            if name == "submit_verdict":
+                has_submit = True
+            else:
+                has_readonly = True
+            parsed.append((call_id, name, args_dict))
+
+        if has_submit and (has_readonly or len(parsed) > 1):
+            raise TurnProtocolError("submit_verdict cannot be mixed with other tool calls")
+        return parsed
+
+    def _safe_trace_path(self, raw_path: object) -> str | None:
+        if not isinstance(raw_path, str):
+            return None
+        try:
+            norm = self.sandbox.normalize_allowed_path(raw_path)
+            return self._redact(norm)[:260]
+        except SandboxAccessError:
+            return None
+
+    def _safe_trace_symbol(self, raw_symbol: object) -> str | None:
+        if not isinstance(raw_symbol, str):
+            return None
+        try:
+            sym = _validate_symbol(raw_symbol)
+            return self._redact(sym)[:128]
+        except SandboxAccessError:
+            return None
+
+    def execute_readonly(
+        self,
+        *,
+        step_index: int,
+        tool_call_id: str,
+        tool_name: str,
+        arguments: Mapping[str, Any],
+    ) -> ToolDispatchOutcome:
+        started = time.monotonic()
+        if tool_name not in _READONLY_TOOL_NAMES:
+            raise TurnProtocolError(f"Tool '{tool_name}' is not a read-only investigation tool")
+
+        canonical_args = json.dumps(arguments, sort_keys=True, ensure_ascii=False, default=str)
+        dedup_key = (tool_name, canonical_args)
+        safe_path = self._safe_trace_path(arguments.get("file_path") or arguments.get("subdir"))
+        safe_sym = self._safe_trace_symbol(arguments.get("symbol"))
+
+        if self._deduplicate and dedup_key in self._seen_calls:
+            payload = {
+                "ok": False,
+                "status_code": "DUPLICATE_SUPPRESSED",
+                "message": (
+                    "Identical tool call was already executed in this investigation. "
+                    "Reuse your prior observation or call submit_verdict."
+                ),
+                "truncated": False,
+            }
+            elapsed = max(0, int((time.monotonic() - started) * 1000))
+            return ToolDispatchOutcome(
+                tool_call_id=tool_call_id,
+                tool_name=tool_name,
+                observation_json=json.dumps(payload, ensure_ascii=False),
+                trace_step=ToolTraceStep(
+                    step_index=step_index,
+                    tool_name=tool_name,  # type: ignore[arg-type]
+                    target_path=safe_path,
+                    symbol=safe_sym,
+                    ok=False,
+                    status_code="DUPLICATE_SUPPRESSED",
+                    item_count=0,
+                    truncated=False,
+                    duplicate_suppressed=True,
+                    elapsed_ms=elapsed,
+                ),
+            )
+
+        if self._deduplicate:
+            self._seen_calls.add(dedup_key)
+        deadline = self.sandbox.new_deadline()
+
+        line_range: tuple[int, int] | None = None
+        item_count = 0
+        truncated = False
+        ok = False
+        status_code = "ERROR"
+
+        try:
+            if tool_name == "read_file_lines":
+                payload, safe_path, line_range, item_count, truncated = self._exec_read_lines(
+                    arguments, deadline=deadline
+                )
+            elif tool_name == "read_symbol_definition":
+                payload, safe_path, safe_sym, item_count, truncated = self._exec_read_symbol(
+                    arguments, deadline=deadline
+                )
+            elif tool_name == "find_references":
+                payload, safe_sym, item_count, truncated = self._exec_find_references(
+                    arguments, deadline=deadline
+                )
+            elif tool_name == "search_code":
+                payload, item_count, truncated = self._exec_search_code(
+                    arguments, deadline=deadline
+                )
+            else:
+                payload, item_count, truncated = self._exec_list_files(arguments, deadline=deadline)
+            ok = bool(payload.get("ok", False))
+            status_code = str(payload.get("status_code", "OK" if ok else "NOT_FOUND"))
+        except SandboxAccessError as exc:
+            status_code = exc.status_code
+            if status_code == "DENIED_POLICY":
+                safe_path = None
+            payload = {
+                "ok": False,
+                "status_code": status_code,
+                "message": str(exc),
+                "truncated": False,
+            }
+
+        # Mandatory fail-closed redaction on every outbound tool observation!
+        raw_obs = json.dumps(payload, ensure_ascii=False)
+        redacted_obs = self._redact(raw_obs)
+        if len(redacted_obs) > MAX_TOOL_OUTPUT_CHARS:
+            truncated = True
+            # Re-wrap safely if JSON envelope itself exceeded cap
+            bounded = self.sandbox.truncate_output(redacted_obs)
+            redacted_obs = json.dumps(
+                {
+                    "ok": ok,
+                    "status_code": "TRUNCATED" if ok else status_code,
+                    "truncated": True,
+                    "excerpt": bounded.text[: MAX_TOOL_OUTPUT_CHARS - 200],
+                },
+                ensure_ascii=False,
+            )
+
+        elapsed = max(0, int((time.monotonic() - started) * 1000))
+        trace = ToolTraceStep(
+            step_index=step_index,
+            tool_name=tool_name,  # type: ignore[arg-type]
+            target_path=safe_path,
+            line_range=line_range,
+            symbol=safe_sym,
+            ok=ok,
+            status_code=status_code,
+            item_count=item_count,
+            truncated=truncated,
+            duplicate_suppressed=False,
+            elapsed_ms=elapsed,
+        )
+        return ToolDispatchOutcome(
+            tool_call_id=tool_call_id,
+            tool_name=tool_name,
+            observation_json=redacted_obs,
+            trace_step=trace,
+        )
+
+    def _exec_read_lines(
+        self, arguments: Mapping[str, Any], *, deadline: float
+    ) -> tuple[dict[str, Any], str, tuple[int, int], int, bool]:
+        raw_path = arguments.get("file_path")
+        if not isinstance(raw_path, str):
+            raise SandboxAccessError("INVALID_ARGUMENT", "file_path must be a string")
+        start_line = _validate_int(arguments.get("start_line"), "start_line", minimum=1)
+        end_line = _validate_int(arguments.get("end_line"), "end_line", minimum=1)
+        if end_line < start_line:
+            raise SandboxAccessError("INVALID_ARGUMENT", "end_line must be >= start_line")
+
+        norm_path, text, _ = self.sandbox.read_text(raw_path, deadline=deadline)
+        lines = text.splitlines()
+        total_lines = len(lines)
+        if total_lines == 0 or start_line > total_lines:
+            return (
+                {
+                    "ok": False,
+                    "status_code": "NOT_FOUND",
+                    "file_path": norm_path,
+                    "total_lines": total_lines,
+                    "message": f"start_line {start_line} exceeds file length ({total_lines})",
+                    "truncated": False,
+                },
+                norm_path,
+                (start_line, end_line),
+                0,
+                False,
+            )
+
+        truncated = False
+        clamped_end = min(end_line, total_lines)
+        if clamped_end - start_line + 1 > MAX_READ_LINES:
+            clamped_end = start_line + MAX_READ_LINES - 1
+            truncated = True
+
+        rendered = _format_numbered(lines, start_line, clamped_end)
+        bounded = self.sandbox.truncate_output(rendered)
+        truncated = truncated or bounded.truncated
+        payload = {
+            "ok": True,
+            "status_code": "TRUNCATED" if truncated else "OK",
+            "file_path": norm_path,
+            "start_line": start_line,
+            "end_line": clamped_end,
+            "total_lines": total_lines,
+            "truncated": truncated,
+            "content": bounded.text,
+        }
+        return (
+            payload,
+            norm_path,
+            (start_line, clamped_end),
+            (clamped_end - start_line + 1),
+            truncated,
+        )
+
+    def _exec_read_symbol(
+        self, arguments: Mapping[str, Any], *, deadline: float
+    ) -> tuple[dict[str, Any], str | None, str, int, bool]:
+        symbol = _validate_symbol(arguments.get("symbol"))
+        raw_file = arguments.get("file_path")
+        leaf = symbol.rsplit(".", 1)[-1]
+        target_names = {symbol, leaf}
+
+        definitions: list[dict[str, Any]] = []
+        scanned_bytes = 0
+        scanned_files = 0
+        primary_path: str | None = None
+
+        def _find_defs_in_text(
+            norm_path: str, text: str, names: set[str]
+        ) -> list[tuple[str, int, int]]:
+            if is_jsts_path(norm_path):
+                StagingFileSandbox.check_deadline(deadline)
+                return find_jsts_symbol_definitions(text, names)
+            tree = _parse_ast_safe(text, norm_path)
+            if tree is None:
+                return []
+            return _find_definitions_in_module(tree, names, deadline=deadline)
+
+        def _extract_from(rel_path: str, names: set[str]) -> None:
+            nonlocal scanned_bytes, scanned_files
+            if scanned_files >= self.sandbox.max_scan_files:
+                return
+            remaining_bytes = self.sandbox.max_scan_bytes - scanned_bytes
+            if remaining_bytes <= 0:
+                return
+            try:
+                norm, text, nbytes = self.sandbox.read_text(
+                    rel_path, deadline=deadline, max_remaining_scan_bytes=remaining_bytes
+                )
+            except SandboxAccessError as exc:
+                if exc.status_code == "SCAN_BUDGET_EXCEEDED":
+                    return
+                raise
+            scanned_files += 1
+            scanned_bytes += nbytes
+            lines = text.splitlines()
+            for def_name, s_ln, e_ln in _find_defs_in_text(norm, text, names):
+                clamped_end = min(e_ln, s_ln + MAX_READ_LINES - 1, len(lines))
+                definitions.append(
+                    {
+                        "file_path": norm,
+                        "symbol": def_name,
+                        "start_line": s_ln,
+                        "end_line": clamped_end,
+                        "truncated": clamped_end < e_ln,
+                        "content": _format_numbered(lines, s_ln, clamped_end),
+                    }
+                )
+
+        if raw_file is not None:
+            if not isinstance(raw_file, str):
+                raise SandboxAccessError("INVALID_ARGUMENT", "file_path must be string or null")
+            norm_origin, origin_text, origin_bytes = self.sandbox.read_text(
+                raw_file, deadline=deadline
+            )
+            primary_path = norm_origin
+            scanned_files += 1
+            scanned_bytes += origin_bytes
+            origin_lines = origin_text.splitlines()
+            for def_name, s_ln, e_ln in _find_defs_in_text(norm_origin, origin_text, target_names):
+                clamped_end = min(e_ln, s_ln + MAX_READ_LINES - 1, len(origin_lines))
+                definitions.append(
+                    {
+                        "file_path": norm_origin,
+                        "symbol": def_name,
+                        "start_line": s_ln,
+                        "end_line": clamped_end,
+                        "truncated": clamped_end < e_ln,
+                        "content": _format_numbered(origin_lines, s_ln, clamped_end),
+                    }
+                )
+            if not definitions:
+                if is_jsts_path(norm_origin):
+                    import_cands = resolve_jsts_import_candidates(
+                        origin_text, symbol, norm_origin, self.sandbox.accessible_files
+                    )
+                else:
+                    origin_tree = _parse_ast_safe(origin_text, norm_origin)
+                    import_cands = (
+                        _resolve_import_candidates(
+                            origin_tree, symbol, norm_origin, self.sandbox.accessible_files
+                        )
+                        if origin_tree is not None
+                        else []
+                    )
+                for cand_file, cand_sym in import_cands:
+                    _extract_from(cand_file, {cand_sym, leaf})
+                    if definitions:
+                        primary_path = cand_file
+                        break
+
+        if not definitions:
+            for rel in self.sandbox.sorted_files:
+                if len(definitions) >= 3:
+                    break
+                if scanned_files >= self.sandbox.max_scan_files or (
+                    scanned_bytes >= self.sandbox.max_scan_bytes
+                ):
+                    break
+                if rel == primary_path:
+                    continue
+                _extract_from(rel, target_names)
+            if definitions and primary_path is None:
+                primary_path = str(definitions[0]["file_path"])
+
+        if not definitions:
+            return (
+                {
+                    "ok": False,
+                    "status_code": "NOT_FOUND",
+                    "symbol": symbol,
+                    "definitions": [],
+                    "truncated": False,
+                },
+                primary_path,
+                symbol,
+                0,
+                False,
+            )
+
+        trimmed_defs: list[dict[str, Any]] = []
+        used_chars = 0
+        truncated = False
+        for d in definitions[:3]:
+            content = str(d["content"])
+            budget_left = max(0, self.sandbox.max_output_chars - 500 - used_chars)
+            if len(content) > budget_left:
+                bounded = self.sandbox.truncate_output(content[:budget_left])
+                d = {**d, "content": bounded.text, "truncated": True}
+                truncated = True
+            else:
+                truncated = truncated or bool(d.get("truncated"))
+            used_chars += len(str(d["content"]))
+            trimmed_defs.append(d)
+
+        payload = {
+            "ok": True,
+            "status_code": "TRUNCATED" if truncated else "OK",
+            "symbol": symbol,
+            "definitions": trimmed_defs,
+            "truncated": truncated,
+        }
+        return payload, primary_path, symbol, len(trimmed_defs), truncated
+
+    def _exec_find_references(
+        self, arguments: Mapping[str, Any], *, deadline: float
+    ) -> tuple[dict[str, Any], str, int, bool]:
+        symbol = _validate_symbol(arguments.get("symbol"))
+        subdir = arguments.get("subdir")
+        if subdir is not None and not isinstance(subdir, str):
+            raise SandboxAccessError("INVALID_ARGUMENT", "subdir must be string or null")
+        max_hits_raw = arguments.get("max_hits", MAX_REFERENCE_HITS)
+        max_hits = _validate_int(max_hits_raw, "max_hits", minimum=1, maximum=MAX_REFERENCE_HITS)
+
+        pattern = re.compile(rf"(?<![A-Za-z0-9_$]){re.escape(symbol)}(?![A-Za-z0-9_$])")
+        files = self.sandbox.filter_accessible_files(subdir=subdir, pattern="*")
+        hits: list[dict[str, Any]] = []
+        scanned_bytes = 0
+        scanned_files = 0
+        truncated = False
+
+        for rel in files:
+            self.sandbox.check_deadline(deadline)
+            remaining_bytes = self.sandbox.max_scan_bytes - scanned_bytes
+            if scanned_files >= self.sandbox.max_scan_files or remaining_bytes <= 0:
+                truncated = True
+                break
+            try:
+                _, text, nbytes = self.sandbox.read_text(
+                    rel, deadline=deadline, max_remaining_scan_bytes=remaining_bytes
+                )
+            except SandboxAccessError as exc:
+                if exc.status_code == "SCAN_BUDGET_EXCEEDED":
+                    truncated = True
+                    break
+                raise
+            scanned_files += 1
+            scanned_bytes += nbytes
+            for idx, line in enumerate(text.splitlines(), start=1):
+                if pattern.search(line):
+                    hits.append({"file_path": rel, "line": idx, "snippet": line.strip()[:160]})
+                    if len(hits) >= max_hits:
+                        truncated = True
+                        break
+            if len(hits) >= max_hits:
+                break
+
+        payload = {
+            "ok": True,
+            "status_code": "TRUNCATED" if truncated else "OK",
+            "symbol": symbol,
+            "hits": hits,
+            "truncated": truncated,
+        }
+        return payload, symbol, len(hits), truncated
+
+    def _exec_search_code(
+        self, arguments: Mapping[str, Any], *, deadline: float
+    ) -> tuple[dict[str, Any], int, bool]:
+        query = _validate_literal_query(arguments.get("query"))
+        path_glob = _validate_glob_pattern(arguments.get("path_glob"))
+        raw_cs = arguments.get("case_sensitive", True)
+        if type(raw_cs) is not bool:
+            raise SandboxAccessError("INVALID_ARGUMENT", "case_sensitive must be a boolean")
+        case_sensitive = raw_cs
+        max_hits_raw = arguments.get("max_hits", MAX_SEARCH_HITS)
+        max_hits = _validate_int(max_hits_raw, "max_hits", minimum=1, maximum=MAX_SEARCH_HITS)
+
+        needle = query if case_sensitive else query.lower()
+        files = self.sandbox.filter_accessible_files(pattern=path_glob)
+        hits: list[dict[str, Any]] = []
+        scanned_bytes = 0
+        scanned_files = 0
+        truncated = False
+
+        for rel in files:
+            self.sandbox.check_deadline(deadline)
+            remaining_bytes = self.sandbox.max_scan_bytes - scanned_bytes
+            if scanned_files >= self.sandbox.max_scan_files or remaining_bytes <= 0:
+                truncated = True
+                break
+            try:
+                _, text, nbytes = self.sandbox.read_text(
+                    rel, deadline=deadline, max_remaining_scan_bytes=remaining_bytes
+                )
+            except SandboxAccessError as exc:
+                if exc.status_code == "SCAN_BUDGET_EXCEEDED":
+                    truncated = True
+                    break
+                raise
+            scanned_files += 1
+            scanned_bytes += nbytes
+            for idx, line in enumerate(text.splitlines(), start=1):
+                haystack = line if case_sensitive else line.lower()
+                if needle in haystack:
+                    hits.append(
+                        {
+                            "file_path": rel,
+                            "line": idx,
+                            "snippet": f"L{idx:04d}: {line.strip()[:MAX_SEARCH_SNIPPET_CHARS]}",
+                        }
+                    )
+                    if len(hits) >= max_hits:
+                        truncated = True
+                        break
+            if len(hits) >= max_hits:
+                break
+
+        payload = {
+            "ok": True,
+            "status_code": "TRUNCATED" if truncated else "OK",
+            "query": query,
+            "scanned_files": scanned_files,
+            "hits": hits,
+            "truncated": truncated,
+        }
+        return payload, len(hits), truncated
+
+    def _exec_list_files(
+        self, arguments: Mapping[str, Any], *, deadline: float
+    ) -> tuple[dict[str, Any], int, bool]:
+        self.sandbox.check_deadline(deadline)
+        subdir = arguments.get("subdir")
+        if subdir is not None and not isinstance(subdir, str):
+            raise SandboxAccessError("INVALID_ARGUMENT", "subdir must be string or null")
+        if isinstance(subdir, str) and subdir.strip() not in {"", "."}:
+            normalize_relative_posix(subdir)
+        pattern = arguments.get("pattern")
+        if pattern is not None and not isinstance(pattern, str):
+            raise SandboxAccessError("INVALID_ARGUMENT", "pattern must be string or null")
+        max_files_raw = arguments.get("max_files", MAX_LIST_FILES)
+        max_files = _validate_int(max_files_raw, "max_files", minimum=1, maximum=MAX_LIST_FILES)
+
+        matched = self.sandbox.filter_accessible_files(subdir=subdir, pattern=pattern or "*")
+        truncated = len(matched) > max_files
+        selected = matched[:max_files]
+        payload = {
+            "ok": True,
+            "status_code": "TRUNCATED" if truncated else "OK",
+            "files": selected,
+            "total_matched": len(matched),
+            "truncated": truncated,
+        }
+        return payload, len(selected), truncated

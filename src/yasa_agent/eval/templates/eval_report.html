@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% set title = "YASA 基线评测" %}
+{% block content %}
+<section>
+  <h2>基线对比 · 总体指标与成本</h2>
+  {% if chart.groups %}
+  <p class="legend"><span class="series1">■ Recall</span><span class="series2">■ Post-Patch FP 消除率</span><span class="series3">■ F1</span></p>
+  <div class="scroll">
+    <svg role="img" aria-label="各基线总体指标与 Token 成本" width="{{ chart.width }}" height="292" viewBox="0 0 {{ chart.width }} 292">
+      {{ grid(chart.width) }}
+      {% for group in chart.groups %}
+      <g text-anchor="middle">
+        {% for bar in group.bars %}
+        <rect class="series{{ loop.index }}" x="{{ bar.x }}" y="{{ bar.y }}" width="{{ bar.width }}" height="{{ bar.height }}">
+          <title>{{ group.label }} · {{ bar.label }} {{ "%.2f%%"|format(bar.value * 100) }}</title>
+        </rect>
+        <text x="{{ bar.x + bar.width / 2 }}" y="{{ bar.y - 6 }}">{{ "%.0f%%"|format(bar.value * 100) }}</text>
+        {% endfor %}
+        <text x="{{ group.x }}" y="248">{{ group.label }}</text>
+        <text x="{{ group.x }}" y="270">{{ group.tokens }} Token</text>
+      </g>
+      {% endfor %}
+    </svg>
+  </div>
+  {% else %}<p>基线不可用</p>{% endif %}
+</section>
+{% for b in report.baselines %}
+<section>
+  <h2>基线 {{ loop.index }}</h2>
+  {{ baseline(b) }}
+  <details><summary>样本结果（{{ b.case_outcomes|length }}）</summary>
+    {% for case in b.case_outcomes %}
+      <p><strong>{{ case.case_id }}</strong> · {{ case.split }} · {{ case.cwe_tag }} ·
+        {{ case.pre_patch_status }} → {{ case.post_patch_status }} · Token {{ case.tokens_used }}</p>
+      {% for note in case.notes %}<pre>{{ note }}</pre>{% endfor %}
+    {% endfor %}
+  </details>
+</section>
+{% endfor %}
+{% endblock %}

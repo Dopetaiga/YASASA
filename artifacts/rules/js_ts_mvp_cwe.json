@@ -1,0 +1,206 @@
+[
+  {
+    "checkerIds": [
+      "taint_flow_js_input"
+    ],
+    "entrypoints": [],
+    "sources": {
+      "TaintSource": [
+        {
+          "path": "req.query",
+          "scopeFile": "",
+          "scopeFunc": ""
+        },
+        {
+          "path": "req.body",
+          "scopeFile": "",
+          "scopeFunc": ""
+        },
+        {
+          "path": "req.params",
+          "scopeFile": "",
+          "scopeFunc": ""
+        },
+        {
+          "path": "req.headers",
+          "scopeFile": "",
+          "scopeFunc": ""
+        },
+        {
+          "path": "ctx.query",
+          "scopeFile": "",
+          "scopeFunc": ""
+        },
+        {
+          "path": "ctx.request.body",
+          "scopeFile": "",
+          "scopeFunc": ""
+        },
+        {
+          "path": "process.argv",
+          "scopeFile": "",
+          "scopeFunc": ""
+        }
+      ]
+    },
+    "sinks": {
+      "FuncCallTaintSink": [
+        {
+          "fsig": "child_process.exec",
+          "args": [0],
+          "attribute": "CWE-78:CommandInjection"
+        },
+        {
+          "fsig": "child_process.execSync",
+          "args": [0],
+          "attribute": "CWE-78:CommandInjection"
+        },
+        {
+          "fsig": "child_process.spawn",
+          "args": [0],
+          "attribute": "CWE-78:CommandInjection"
+        },
+        {
+          "fsig": "child_process.spawnSync",
+          "args": [0],
+          "attribute": "CWE-78:CommandInjection"
+        },
+        {
+          "fsig": "exec",
+          "args": [0],
+          "attribute": "CWE-78:CommandInjection"
+        },
+        {
+          "fsig": "execSync",
+          "args": [0],
+          "attribute": "CWE-78:CommandInjection"
+        },
+        {
+          "fsig": "spawn",
+          "args": [0],
+          "attribute": "CWE-78:CommandInjection"
+        },
+        {
+          "fsig": "spawnSync",
+          "args": [0],
+          "attribute": "CWE-78:CommandInjection"
+        },
+        {
+          "fsig": "eval",
+          "args": [0],
+          "attribute": "CWE-94:CodeInjection"
+        },
+        {
+          "fsig": "Function",
+          "args": ["*"],
+          "attribute": "CWE-94:CodeInjection"
+        },
+        {
+          "fsig": "fs.readFile",
+          "args": [0],
+          "attribute": "CWE-22:PathTraversal"
+        },
+        {
+          "fsig": "fs.readFileSync",
+          "args": [0],
+          "attribute": "CWE-22:PathTraversal"
+        },
+        {
+          "fsig": "fs.writeFile",
+          "args": [0],
+          "attribute": "CWE-22:PathTraversal"
+        },
+        {
+          "fsig": "fs.writeFileSync",
+          "args": [0],
+          "attribute": "CWE-22:PathTraversal"
+        },
+        {
+          "fsig": "fs.createReadStream",
+          "args": [0],
+          "attribute": "CWE-22:PathTraversal"
+        },
+        {
+          "fsig": "fs.promises.readFile",
+          "args": [0],
+          "attribute": "CWE-22:PathTraversal"
+        },
+        {
+          "fsig": "fs.promises.writeFile",
+          "args": [0],
+          "attribute": "CWE-22:PathTraversal"
+        },
+        {
+          "fsig": "readFile",
+          "args": [0],
+          "attribute": "CWE-22:PathTraversal"
+        },
+        {
+          "fsig": "readFileSync",
+          "args": [0],
+          "attribute": "CWE-22:PathTraversal"
+        },
+        {
+          "fsig": "fetch",
+          "args": [0],
+          "attribute": "CWE-918:SSRF"
+        },
+        {
+          "fsig": "axios.get",
+          "args": [0],
+          "attribute": "CWE-918:SSRF"
+        },
+        {
+          "fsig": "axios.post",
+          "args": [0],
+          "attribute": "CWE-918:SSRF"
+        },
+        {
+          "fsig": "axios.request",
+          "args": [0],
+          "attribute": "CWE-918:SSRF"
+        },
+        {
+          "fsig": "http.get",
+          "args": [0],
+          "attribute": "CWE-918:SSRF"
+        },
+        {
+          "fsig": "http.request",
+          "args": [0],
+          "attribute": "CWE-918:SSRF"
+        },
+        {
+          "fsig": "https.get",
+          "args": [0],
+          "attribute": "CWE-918:SSRF"
+        },
+        {
+          "fsig": "https.request",
+          "args": [0],
+          "attribute": "CWE-918:SSRF"
+        },
+        {
+          "fsig": "got",
+          "args": [0],
+          "attribute": "CWE-918:SSRF"
+        },
+        {
+          "fsig": "undici.request",
+          "args": [0],
+          "attribute": "CWE-918:SSRF"
+        }
+      ]
+    },
+    "sanitizers": {
+      "TaintSanitizer": [
+        {
+          "fsig": "path.basename"
+        },
+        {
+          "fsig": "encodeURIComponent"
+        }
+      ]
+    }
+  }
+]

@@ -1,0 +1,33 @@
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.yasa-cache/
+eval_runs/
+dist/
+
+# Runtime logs & local caches/databases
+logs/
+*.log
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+
+# Local secrets & configs
+.env
+.env.*
+!.env.example
+config.yaml
+config.yml
+config.local.yaml
+config.local.yml
+*.pem
+*.key
+
+# Private personal notes & local tool harness dirs
+docs/strategy/
+docs/records/
+.agents/
+.zcode/

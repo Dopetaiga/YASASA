@@ -1,0 +1,859 @@
+"""Immutable deterministic audit state machine for single-repo static audits."""
+
+from __future__ import annotations
+
+import json
+import time
+import uuid
+from collections.abc import Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Literal
+
+from .. import __version__
+from ..artifacts import (
+    DEFAULT_PLAYBOOK_RELATIVE_PATHS,
+    ArtifactValidationError,
+    default_rule_path_for_language,
+    load_playbooks,
+    load_rule_bundle,
+)
+from ..config import Settings
+from ..gateway import (
+    BudgetExceededError,
+    CacheContext,
+    ModelGatewayError,
+    SchemaValidationFailedError,
+    TieredModelGateway,
+    compute_finding_rule_hash,
+)
+from ..gateway.budget import Usage
+from ..languages import resolve_language_profile
+from ..models import (
+    AuditReport,
+    AuditVerdict,
+    ContextSlice,
+    EvidenceCitation,
+    NormalizedFinding,
+    RuleManifest,
+    RunStatus,
+    RunTelemetry,
+    ScanDiagnostics,
+    SliceSummary,
+    TraceHop,
+)
+from ..runner import (
+    ACCESS_POLICY_VERSION,
+    CommandBuilder,
+    StagingView,
+    YasaPythonRunner,
+    create_staging_view,
+    redact_log_text,
+    run_sharded_scan,
+    scan_deterministic_sink_fallback,
+    select_files_for_shards,
+)
+from ..slicer import AstContextSlicer
+from ..tools import StagingFileSandbox
+from .agent_critic import BoundedCriticAgent
+from .schemas import CriticResponse, PreFilterResponse
+from .verifier import VERIFIER_VERSION, EvidenceVerifier, check_verdict_substance
+
+SCHEMA_VERSION: Literal["1.2-draft", "1.2"] = "1.2"
+EXCLUDED_SNIPPET_MARKER = "[EXCLUDED_BY_MODEL_ACCESS_POLICY]"
+
+
+def _mask_disallowed_hop_snippets(
+    finding: NormalizedFinding,
+    accessible_files: frozenset[str],
+) -> NormalizedFinding:
+    """Mask hop.snippet for any file outside model_accessible_files before prompts or reports."""
+    masked_hops: list[TraceHop] = []
+    changed = False
+    for hop in finding.hops:
+        if hop.file_path not in accessible_files and hop.snippet != EXCLUDED_SNIPPET_MARKER:
+            masked_hops.append(hop.model_copy(update={"snippet": EXCLUDED_SNIPPET_MARKER}))
+            changed = True
+        else:
+            masked_hops.append(hop)
+    if not changed:
+        return finding
+    return finding.model_copy(update={"hops": masked_hops})
+
+
+def _elapsed_ms(started: float) -> int:
+    return max(0, int((time.monotonic() - started) * 1000))
+
+
+def _build_finding_prompt(
+    playbook_text: str,
+    finding: NormalizedFinding,
+    context_slice: ContextSlice,
+) -> str:
+    finding_meta = {
+        "finding_id": finding.finding_id,
+        "checker_id": finding.checker_id,
+        "rule_name": finding.rule_name,
+        "cwe_tag": finding.cwe_tag,
+        "entrypoint_file": finding.entrypoint_file,
+        "entrypoint_func": finding.entrypoint_func,
+        "entrypoint_attr": finding.entrypoint_attr,
+        "sink_file": finding.sink_file,
+        "sink_line": finding.sink_line,
+        "hops": [hop.model_dump() for hop in finding.hops],
+    }
+    slice_body = "\n\n".join(context_slice.snippet_blocks) or "(no source context available)"
+    return (
+        f"{playbook_text.strip()}\n\n"
+        f"## Candidate Finding Metadata\n"
+        f"```json\n{json.dumps(finding_meta, ensure_ascii=False, indent=2)}\n```\n\n"
+        f"## ContextSlice (truncated={context_slice.truncated}, "
+        f"fallback_mode={context_slice.fallback_mode})\n"
+        f"{slice_body}\n"
+    )
+
+
+def _to_slice_summary(context_slice: ContextSlice) -> SliceSummary:
+    return SliceSummary(
+        finding_id=context_slice.finding_id,
+        files_included=context_slice.files_included,
+        char_count=context_slice.char_count,
+        estimated_tokens=context_slice.estimated_tokens,
+        truncated=context_slice.truncated,
+        compression_ratio=context_slice.compression_ratio,
+        fallback_mode=context_slice.fallback_mode,
+        notes=context_slice.notes,
+    )
+
+
+class AuditPipeline:
+    """Immutable deterministic state machine for single-repository defensive static audits."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        runner: YasaPythonRunner | None = None,
+        slicer: AstContextSlicer | None = None,
+        gateway: TieredModelGateway | None = None,
+        verifier: EvidenceVerifier | None = None,
+    ) -> None:
+        self.settings = settings
+        self.runner = runner or YasaPythonRunner(settings)
+        self.slicer = slicer or AstContextSlicer(
+            max_chars=settings.slice_max_chars,
+            max_func_lines=settings.slice_max_func_lines,
+        )
+        self._external_gateway = gateway
+        self.verifier = verifier or EvidenceVerifier(line_tolerance=2)
+
+    def _empty_telemetry(self, stage_timings: dict[str, int]) -> RunTelemetry:
+        return RunTelemetry(
+            stage_timings_ms=stage_timings,
+            llm_calls_used=0,
+            llm_calls_limit=self.settings.max_llm_calls,
+            tokens_by_tier={"fast": 0, "strong": 0},
+            usage_status="none",
+            cache_hits=0,
+            cache_misses=0,
+            hallucination_rejected_count=0,
+            budget_tripped=False,
+        )
+
+    def _config_error_report(
+        self,
+        *,
+        run_id: str,
+        created_at: datetime,
+        target_name: str,
+        warnings: list[str],
+        stage_timings: dict[str, int],
+        playbook_hashes: dict[str, str] | None = None,
+        rule_manifest: RuleManifest | None = None,
+        repo_fingerprint: str | None = None,
+    ) -> AuditReport:
+        diagnostics = ScanDiagnostics(
+            run_status="CONFIG_ERROR",
+            yasa_exit_code=None,
+            yasa_version=None,
+            excluded_dirs=list(self.settings.excluded_dirs),
+            skipped_symlinks={},
+            parse_failures={},
+            files_scanned=None,
+            entrypoints_count=None,
+            sources_count=None,
+            sinks_count=None,
+            mem_limit_env_mb=self.settings.yasa_mem_limit_delta_mb,
+            timeout_seconds=self.settings.yasa_timeout_seconds,
+            timed_out=False,
+            log_excerpt="",
+            warnings=warnings,
+        )
+        return AuditReport(
+            schema_version=SCHEMA_VERSION,
+            audit_mode=self.settings.audit_mode,
+            run_id=run_id,
+            created_at=created_at,
+            app_version=__version__,
+            yasa_version=None,
+            target_repo_name=target_name,
+            repo_fingerprint=repo_fingerprint,
+            config_fingerprint=self.settings.config_fingerprint(),
+            rule_manifest=rule_manifest,
+            playbook_hashes=playbook_hashes or {},
+            run_status="CONFIG_ERROR",
+            scan_diagnostics=diagnostics,
+            findings=[],
+            slices_summary=[],
+            verdicts=[],
+            telemetry=self._empty_telemetry(stage_timings),
+        )
+
+    def run(
+        self,
+        target_dir: Path,
+        *,
+        rule_paths: Sequence[str | Path] | None = None,
+        playbook_paths: dict[str, str | Path] | None = None,
+        base_dir: Path | None = None,
+        include_subdirs: Sequence[str] | None = None,
+        output_dir: Path | None = None,
+        skip_prefilter: bool = False,
+        offline: bool = False,
+        shard_by_subdir: bool = False,
+        command_builder: CommandBuilder | None = None,
+        skip_binary_check: bool = False,
+        yasa_version_override: str | None = None,
+    ) -> AuditReport:
+        """Execute INIT->SCAN->SLICE->PRE_FILTER->CRITIC->VERIFY_EVIDENCE->REPORT."""
+        run_id = uuid.uuid4().hex[:16]
+        created_at = datetime.now(UTC)
+        resolved_target = target_dir.expanduser().resolve(strict=False)
+        target_name = resolved_target.name or str(target_dir)
+        stage_timings: dict[str, int] = {}
+
+        # --- Stage 1: INIT ---
+        t_init = time.monotonic()
+        profile, _lang_counts = resolve_language_profile(
+            self.settings.language,
+            resolved_target,
+            excluded_dirs=self.settings.excluded_dirs,
+            include_subdirs=include_subdirs,
+        )
+        effective_rules = (
+            list(rule_paths) if rule_paths else [default_rule_path_for_language(profile.name)]
+        )
+        effective_playbooks = playbook_paths or DEFAULT_PLAYBOOK_RELATIVE_PATHS
+
+        try:
+            playbooks = load_playbooks(effective_playbooks, base_dir=base_dir)
+        except ArtifactValidationError as exc:
+            stage_timings["INIT"] = _elapsed_ms(t_init)
+            return self._config_error_report(
+                run_id=run_id,
+                created_at=created_at,
+                target_name=target_name,
+                warnings=[str(exc)],
+                stage_timings=stage_timings,
+            )
+
+        try:
+            rule_bundle = load_rule_bundle(effective_rules, base_dir=base_dir)
+        except ArtifactValidationError as exc:
+            stage_timings["INIT"] = _elapsed_ms(t_init)
+            return self._config_error_report(
+                run_id=run_id,
+                created_at=created_at,
+                target_name=target_name,
+                warnings=[str(exc)],
+                stage_timings=stage_timings,
+                playbook_hashes=playbooks.hashes,
+            )
+
+        # Validate cache_path outside target before creating staging
+        try:
+            resolved_cache_path = self.settings.cache_path_for(resolved_target)
+        except ValueError as exc:
+            stage_timings["INIT"] = _elapsed_ms(t_init)
+            return self._config_error_report(
+                run_id=run_id,
+                created_at=created_at,
+                target_name=target_name,
+                warnings=[str(exc)],
+                stage_timings=stage_timings,
+                playbook_hashes=playbooks.hashes,
+                rule_manifest=rule_bundle.manifest,
+            )
+
+        try:
+            staging: StagingView = create_staging_view(
+                resolved_target,
+                excluded_dirs=self.settings.excluded_dirs,
+                include_subdirs=include_subdirs,
+                output_dir=output_dir,
+                cache_path=resolved_cache_path,
+                allowed_extensions=profile.source_extensions,
+            )
+        except ValueError as exc:
+            stage_timings["INIT"] = _elapsed_ms(t_init)
+            return self._config_error_report(
+                run_id=run_id,
+                created_at=created_at,
+                target_name=target_name,
+                warnings=[str(exc)],
+                stage_timings=stage_timings,
+                playbook_hashes=playbooks.hashes,
+                rule_manifest=rule_bundle.manifest,
+            )
+
+        stage_timings["INIT"] = _elapsed_ms(t_init)
+
+        owns_gateway = False
+        gateway = self._external_gateway
+        try:
+            # --- Stage 2: SCAN ---
+            t_scan = time.monotonic()
+            if shard_by_subdir:
+                scan_result = run_sharded_scan(
+                    self.runner,
+                    resolved_target,
+                    full_staging=staging,
+                    rule_paths=effective_rules,
+                    base_dir=base_dir,
+                    include_subdirs=include_subdirs,
+                    output_dir=output_dir,
+                    cache_path=resolved_cache_path,
+                    command_builder=command_builder,
+                    skip_binary_check=skip_binary_check,
+                    yasa_version_override=yasa_version_override,
+                    profile=profile,
+                )
+            else:
+                scan_result = self.runner.run_scan(
+                    resolved_target,
+                    rule_paths=effective_rules,
+                    base_dir=base_dir,
+                    include_subdirs=include_subdirs,
+                    output_dir=output_dir,
+                    cache_path=resolved_cache_path,
+                    staging=staging,
+                    command_builder=command_builder,
+                    skip_binary_check=skip_binary_check,
+                    yasa_version_override=yasa_version_override,
+                    profile=profile,
+                )
+            stage_timings["SCAN"] = _elapsed_ms(t_scan)
+
+            diagnostics = scan_result.diagnostics
+            findings = list(scan_result.findings)
+            scan_status = diagnostics.run_status
+            accessible_set = staging.model_accessible_files
+            sandbox = StagingFileSandbox(staging.staging_dir, accessible_set)
+
+            # Non-recoverable non-timeout scan failure: never disguise as clean 0 findings
+            if scan_status in {"CONFIG_ERROR", "ENGINE_ERROR", "INVALID_OUTPUT"}:
+                t_rep = time.monotonic()
+                stage_timings["REPORT"] = _elapsed_ms(t_rep)
+                return AuditReport(
+                    schema_version=SCHEMA_VERSION,
+                    audit_mode=self.settings.audit_mode,
+                    run_id=run_id,
+                    created_at=created_at,
+                    app_version=__version__,
+                    yasa_version=diagnostics.yasa_version,
+                    target_repo_name=target_name,
+                    repo_fingerprint=staging.repo_fingerprint,
+                    config_fingerprint=self.settings.config_fingerprint(),
+                    rule_manifest=scan_result.rule_manifest or rule_bundle.manifest,
+                    playbook_hashes=playbooks.hashes,
+                    run_status=scan_status,
+                    scan_diagnostics=diagnostics,
+                    findings=[],
+                    slices_summary=[],
+                    verdicts=[],
+                    telemetry=self._empty_telemetry(stage_timings),
+                )
+
+            # --- Channel B: 0-Token deterministic Sink fallback (timeout_only/auto/always/off) ---
+            fb_mode = self.settings.sink_fallback_mode
+            fb_target_files: tuple[str, ...] | None = None
+            run_fallback = False
+            fallback_reason = ""
+            if fb_mode == "always":
+                run_fallback = True
+                fb_target_files = None
+                fallback_reason = "always"
+            elif fb_mode in {"timeout_only", "auto"}:
+                if scan_status == "TIMED_OUT":
+                    run_fallback = True
+                    fb_target_files = None
+                    fallback_reason = "full_timeout"
+                elif scan_result.timed_out_shards:
+                    run_fallback = True
+                    fb_target_files = select_files_for_shards(
+                        accessible_set, scan_result.timed_out_shards
+                    )
+                    fallback_reason = "shard_timeout"
+                elif fb_mode == "auto" and not findings and scan_status in {"COMPLETED", "PARTIAL"}:
+                    run_fallback = True
+                    fb_target_files = None
+                    fallback_reason = "zero_findings"
+
+            fallback_added = 0
+            if run_fallback:
+                fb_res = scan_deterministic_sink_fallback(
+                    sandbox,
+                    rule_bundle.merged_rules,
+                    target_files=fb_target_files,
+                    existing_channel_a=findings,
+                    max_candidates=self.settings.max_fallback_candidates,
+                )
+                if fb_res.findings:
+                    findings.extend(fb_res.findings)
+                    fallback_added = len(fb_res.findings)
+                if fallback_reason in {"full_timeout", "shard_timeout"} and (
+                    fallback_added > 0 or fb_res.scan_limit_hit
+                ):
+                    extra_warnings = list(diagnostics.warnings)
+                    extra_warnings.append(
+                        f"Channel B sink fallback ({fallback_reason}) added "
+                        f"{fallback_added} candidate(s) "
+                        f"(matched={fb_res.total_matched_before_cap}, "
+                        f"truncated={fb_res.truncated_by_cap})"
+                    )
+                    diagnostics = diagnostics.model_copy(update={"warnings": extra_warnings})
+
+            # Full TIMED_OUT with 0 fallback candidates -> keep TIMED_OUT (exit 3), 0 LLM calls
+            if scan_status == "TIMED_OUT" and not findings:
+                t_rep = time.monotonic()
+                stage_timings["REPORT"] = _elapsed_ms(t_rep)
+                return AuditReport(
+                    schema_version=SCHEMA_VERSION,
+                    audit_mode=self.settings.audit_mode,
+                    run_id=run_id,
+                    created_at=created_at,
+                    app_version=__version__,
+                    yasa_version=diagnostics.yasa_version,
+                    target_repo_name=target_name,
+                    repo_fingerprint=staging.repo_fingerprint,
+                    config_fingerprint=self.settings.config_fingerprint(),
+                    rule_manifest=scan_result.rule_manifest or rule_bundle.manifest,
+                    playbook_hashes=playbooks.hashes,
+                    run_status="TIMED_OUT",
+                    scan_diagnostics=diagnostics,
+                    findings=[],
+                    slices_summary=[],
+                    verdicts=[],
+                    telemetry=self._empty_telemetry(stage_timings),
+                )
+
+            # Confirmed 0 findings: short-circuit directly to REPORT with 0 LLM calls
+            # (If scan_status == "PARTIAL" due to parse_failures, keep root_status="PARTIAL")
+            if not findings:
+                t_rep = time.monotonic()
+                stage_timings["REPORT"] = _elapsed_ms(t_rep)
+                return AuditReport(
+                    schema_version=SCHEMA_VERSION,
+                    audit_mode=self.settings.audit_mode,
+                    run_id=run_id,
+                    created_at=created_at,
+                    app_version=__version__,
+                    yasa_version=diagnostics.yasa_version,
+                    target_repo_name=target_name,
+                    repo_fingerprint=staging.repo_fingerprint,
+                    config_fingerprint=self.settings.config_fingerprint(),
+                    rule_manifest=scan_result.rule_manifest or rule_bundle.manifest,
+                    playbook_hashes=playbooks.hashes,
+                    run_status=scan_status,
+                    scan_diagnostics=diagnostics,
+                    findings=[],
+                    slices_summary=[],
+                    verdicts=[],
+                    telemetry=self._empty_telemetry(stage_timings),
+                )
+
+            # --- Stage 3: SLICE (with hop.snippet masking for non-accessible files) ---
+            t_slice = time.monotonic()
+            allowed_files = set(accessible_set)
+            findings = [_mask_disallowed_hop_snippets(f, accessible_set) for f in findings]
+            slices_by_id: dict[str, ContextSlice] = {}
+            slices_summary: list[SliceSummary] = []
+            for finding in findings:
+                ctx_slice = self.slicer.slice_finding(
+                    finding,
+                    root_dir=staging.staging_dir,
+                    allowed_files=allowed_files,
+                )
+                slices_by_id[finding.finding_id] = ctx_slice
+                slices_summary.append(_to_slice_summary(ctx_slice))
+            stage_timings["SLICE"] = _elapsed_ms(t_slice)
+
+            # Prepare gateway only when findings exist and not offline
+            if not offline and gateway is None:
+                gateway = TieredModelGateway(self.settings, target=resolved_target, offline=offline)
+                owns_gateway = True
+
+            # --- Stages 4, 5, 6: PRE_FILTER -> CRITIC -> VERIFY_EVIDENCE ---
+            t_prefilter_total = 0
+            t_critic_total = 0
+            t_verify_total = 0
+            verdicts: list[AuditVerdict] = []
+            budget_exhausted = False
+            bundle_hash = (scan_result.rule_manifest or rule_bundle.manifest).rule_bundle_hash
+            extra_policy_parts = {
+                "access_policy": ACCESS_POLICY_VERSION,
+                "verifier": VERIFIER_VERSION,
+            }
+
+            for finding in findings:
+                ctx_slice = slices_by_id[finding.finding_id]
+                finding_rule_hash = compute_finding_rule_hash(
+                    finding, rule_bundle.merged_rules, bundle_hash
+                )
+
+                if offline:
+                    verdicts.append(
+                        AuditVerdict(
+                            finding_id=finding.finding_id,
+                            status="BUDGET_SKIPPED",
+                            error_reason="Skipped LLM evaluation in --offline mode",
+                            evidence=[],
+                            checklist=[],
+                            verification_status="NOT_APPLICABLE",
+                        )
+                    )
+                    continue
+
+                if budget_exhausted:
+                    verdicts.append(
+                        AuditVerdict(
+                            finding_id=finding.finding_id,
+                            status="BUDGET_SKIPPED",
+                            error_reason="Skipped after run budget limit was tripped",
+                            evidence=[],
+                            checklist=[],
+                            verification_status="NOT_APPLICABLE",
+                        )
+                    )
+                    continue
+
+                assert gateway is not None
+
+                # Stage 4: PRE_FILTER (fast tier, optional if no fast endpoints or skipped)
+                if not skip_prefilter and self.settings.fast and "prefilter" in playbooks.texts:
+                    t_pf = time.monotonic()
+                    pf_prompt = _build_finding_prompt(
+                        playbooks.texts["prefilter"], finding, ctx_slice
+                    )
+                    pf_cache = CacheContext(
+                        repo_fingerprint=staging.repo_fingerprint,
+                        rule_bundle_hash=finding_rule_hash,
+                        finding_id=finding.finding_id,
+                        stage="PRE_FILTER",
+                        playbook_hash=playbooks.hashes["prefilter"],
+                        schema_version=SCHEMA_VERSION,
+                    )
+                    try:
+                        pf_resp = gateway.call_structured(
+                            "fast",
+                            pf_prompt,
+                            PreFilterResponse,
+                            cache_context=pf_cache,
+                            temperature=0.0,
+                            extra_cache_parts=extra_policy_parts,
+                        )
+                    except BudgetExceededError as exc:
+                        t_prefilter_total += _elapsed_ms(t_pf)
+                        budget_exhausted = True
+                        verdicts.append(
+                            AuditVerdict(
+                                finding_id=finding.finding_id,
+                                status="BUDGET_SKIPPED",
+                                error_reason=redact_log_text(str(exc)) or "Budget exceeded",
+                                evidence=[],
+                                checklist=[],
+                                verification_status="NOT_APPLICABLE",
+                            )
+                        )
+                        continue
+                    except (SchemaValidationFailedError, ModelGatewayError) as exc:
+                        t_prefilter_total += _elapsed_ms(t_pf)
+                        verdicts.append(
+                            AuditVerdict(
+                                finding_id=finding.finding_id,
+                                status="LLM_ERROR",
+                                error_reason=redact_log_text(f"PRE_FILTER failed: {exc}"),
+                                evidence=[],
+                                checklist=[],
+                                verification_status="NOT_APPLICABLE",
+                            )
+                        )
+                        continue
+
+                    t_prefilter_total += _elapsed_ms(t_pf)
+                    if pf_resp.data.drop_as_false_positive:
+                        verdicts.append(
+                            AuditVerdict(
+                                finding_id=finding.finding_id,
+                                status="FALSE_POSITIVE",
+                                confidence=pf_resp.data.confidence,
+                                falsification_summary=f"[PRE_FILTER] {pf_resp.data.reason}",
+                                remediation_suggestion=None,
+                                model_used=pf_resp.model_used,
+                                evidence=[],
+                                checklist=[],
+                                verification_status="NOT_APPLICABLE",
+                                hallucination_rejected=False,
+                                cache_hit=pf_resp.cache_hit,
+                            )
+                        )
+                        continue
+
+                # Stage 5 & 6: CRITIC + VERIFY_EVIDENCE
+                critic_prompt = _build_finding_prompt(playbooks.texts["critic"], finding, ctx_slice)
+
+                if self.settings.audit_mode == "agent":
+                    agent_cache = CacheContext(
+                        repo_fingerprint=staging.repo_fingerprint,
+                        rule_bundle_hash=finding_rule_hash,
+                        finding_id=finding.finding_id,
+                        stage="CRITIC_AGENT",
+                        playbook_hash=playbooks.hashes["critic"],
+                        schema_version=SCHEMA_VERSION,
+                    )
+                    agent = BoundedCriticAgent(
+                        gateway,
+                        self.verifier,
+                        max_steps=self.settings.critic_max_steps,
+                        max_readonly_calls_per_turn=self.settings.max_readonly_calls_per_turn,
+                        enable_fast_locator=self.settings.enable_fast_locator,
+                        locator_max_steps=self.settings.locator_max_steps,
+                        offline=offline,
+                    )
+                    outcome = agent.investigate(
+                        finding=finding,
+                        prompt=critic_prompt,
+                        sandbox=sandbox,
+                        cache_context=agent_cache,
+                    )
+                    t_critic_total += outcome.critic_ms
+                    t_verify_total += outcome.verify_ms
+                    if outcome.budget_tripped:
+                        budget_exhausted = True
+                    verdicts.append(outcome.verdict)
+                    continue
+
+                critic_cache = CacheContext(
+                    repo_fingerprint=staging.repo_fingerprint,
+                    rule_bundle_hash=finding_rule_hash,
+                    finding_id=finding.finding_id,
+                    stage="CRITIC",
+                    playbook_hash=playbooks.hashes["critic"],
+                    schema_version=SCHEMA_VERSION,
+                )
+
+                repair_feedback: str | None = None
+                had_hallucination_rejection = False
+                final_verdict: AuditVerdict | None = None
+
+                for attempt in range(2):
+                    t_cr = time.monotonic()
+                    try:
+                        cr_resp = gateway.call_structured(
+                            "strong",
+                            critic_prompt,
+                            CriticResponse,
+                            cache_context=critic_cache,
+                            temperature=0.0,
+                            repair_feedback=repair_feedback,
+                            extra_cache_parts=extra_policy_parts,
+                            store_in_cache=False,
+                        )
+                    except BudgetExceededError as exc:
+                        t_critic_total += _elapsed_ms(t_cr)
+                        budget_exhausted = True
+                        final_verdict = AuditVerdict(
+                            finding_id=finding.finding_id,
+                            status="BUDGET_SKIPPED",
+                            error_reason=redact_log_text(str(exc)) or "Budget exceeded",
+                            evidence=[],
+                            checklist=[],
+                            verification_status="NOT_APPLICABLE",
+                            hallucination_rejected=had_hallucination_rejection,
+                        )
+                        break
+                    except (SchemaValidationFailedError, ModelGatewayError) as exc:
+                        t_critic_total += _elapsed_ms(t_cr)
+                        final_verdict = AuditVerdict(
+                            finding_id=finding.finding_id,
+                            status="LLM_ERROR",
+                            error_reason=redact_log_text(f"CRITIC failed: {exc}"),
+                            evidence=[],
+                            checklist=[],
+                            verification_status="NOT_APPLICABLE",
+                            hallucination_rejected=had_hallucination_rejection,
+                        )
+                        break
+                    t_critic_total += _elapsed_ms(t_cr)
+
+                    # Deterministic Evidence + Lightweight Anti-Placeholder Verification
+                    t_vf = time.monotonic()
+                    raw_citations = [
+                        EvidenceCitation(
+                            file_path=item.file_path,
+                            start_line=item.start_line,
+                            end_line=item.end_line,
+                            symbol_or_quote=item.symbol_or_quote,
+                            reason=item.reason,
+                            verified=False,
+                        )
+                        for item in cr_resp.data.evidence
+                    ]
+                    ver_result = self.verifier.verify(
+                        raw_citations,
+                        root_dir=staging.staging_dir,
+                        allowed_files=allowed_files,
+                        require_non_empty=(cr_resp.data.status == "HIGH_CONFIDENCE"),
+                    )
+                    stub_failures = check_verdict_substance(
+                        cr_resp.data.falsification_summary,
+                        cr_resp.data.remediation_suggestion,
+                        status=cr_resp.data.status,
+                    )
+                    t_verify_total += _elapsed_ms(t_vf)
+
+                    if ver_result.passed and not stub_failures:
+                        if (
+                            not cr_resp.cache_hit
+                            and cr_resp.cache_key is not None
+                            and not cr_resp.used_fallback
+                        ):
+                            gateway.persist_structured_cache(
+                                cr_resp.cache_key,
+                                cr_resp.data,
+                                Usage(
+                                    cr_resp.prompt_tokens,
+                                    cr_resp.completion_tokens,
+                                    cr_resp.total_tokens,
+                                    cr_resp.usage_estimated,
+                                ),
+                            )
+                        final_verdict = AuditVerdict(
+                            finding_id=finding.finding_id,
+                            status=cr_resp.data.status,
+                            confidence=cr_resp.data.confidence,
+                            falsification_summary=cr_resp.data.falsification_summary,
+                            remediation_suggestion=cr_resp.data.remediation_suggestion,
+                            model_used=cr_resp.model_used,
+                            evidence=ver_result.citations,
+                            checklist=cr_resp.data.checklist,
+                            verification_status="PASSED",
+                            hallucination_rejected=had_hallucination_rejection,
+                            cache_hit=cr_resp.cache_hit,
+                        )
+                        break
+
+                    # Track source-citation hallucination rejection independently of stub rejects
+                    if not ver_result.passed:
+                        had_hallucination_rejection = True
+                    all_failures = [*ver_result.failures, *stub_failures]
+                    if attempt == 0:
+                        failure_lines = "\n".join(f"- {msg}" for msg in all_failures)
+                        if ver_result.passed and stub_failures:
+                            repair_feedback = (
+                                "Verdict substance verification failed (STUB_SUMMARY_REJECTED). "
+                                "Replace any placeholder or empty stub text in "
+                                "falsification_summary and remediation_suggestion with "
+                                "substantive analysis grounded in the ContextSlice:\n"
+                                f"{failure_lines}"
+                            )
+                        else:
+                            repair_feedback = (
+                                "Evidence verification failed against the actual source files. "
+                                "Revise your citations using ONLY exact paths, 1-based line "
+                                "ranges, and symbols/quotes present in the ContextSlice, and "
+                                "provide substantive non-placeholder summary/remediation:\n"
+                                f"{failure_lines}"
+                            )
+                        continue
+
+                    # Second attempt also failed -> force downgrade to NEEDS_REVIEW_UNVERIFIED
+                    final_verdict = AuditVerdict(
+                        finding_id=finding.finding_id,
+                        status="NEEDS_REVIEW_UNVERIFIED",
+                        confidence=cr_resp.data.confidence,
+                        falsification_summary=cr_resp.data.falsification_summary,
+                        remediation_suggestion=cr_resp.data.remediation_suggestion,
+                        model_used=cr_resp.model_used,
+                        error_reason="; ".join(all_failures),
+                        evidence=ver_result.citations,
+                        checklist=cr_resp.data.checklist,
+                        verification_status="FAILED",
+                        hallucination_rejected=had_hallucination_rejection,
+                        cache_hit=cr_resp.cache_hit,
+                    )
+
+                assert final_verdict is not None
+                verdicts.append(final_verdict)
+
+            stage_timings["PRE_FILTER"] = t_prefilter_total
+            stage_timings["CRITIC"] = t_critic_total
+            stage_timings["VERIFY_EVIDENCE"] = t_verify_total
+
+            # --- Stage 7: REPORT assembly ---
+            t_rep = time.monotonic()
+            hallucination_rejected_count = sum(1 for v in verdicts if v.hallucination_rejected)
+            if gateway is not None:
+                gw_tel = gateway.telemetry_fields()
+                telemetry = RunTelemetry(
+                    stage_timings_ms=stage_timings,
+                    llm_calls_used=int(gw_tel["llm_calls_used"]),  # type: ignore[arg-type]
+                    llm_calls_limit=int(gw_tel["llm_calls_limit"]),  # type: ignore[arg-type]
+                    tokens_by_tier=dict(gw_tel["tokens_by_tier"]),  # type: ignore[arg-type]
+                    usage_status=gw_tel["usage_status"],  # type: ignore[arg-type]
+                    cache_hits=int(gw_tel["cache_hits"]),  # type: ignore[arg-type]
+                    cache_misses=int(gw_tel["cache_misses"]),  # type: ignore[arg-type]
+                    hallucination_rejected_count=hallucination_rejected_count,
+                    budget_tripped=bool(gw_tel["budget_tripped"]),
+                )
+            else:
+                telemetry = self._empty_telemetry(stage_timings)
+
+            has_incomplete_verdict = any(
+                v.status in {"BUDGET_SKIPPED", "LLM_ERROR"} for v in verdicts
+            )
+            final_status: RunStatus = (
+                "PARTIAL"
+                if (
+                    scan_status in {"PARTIAL", "TIMED_OUT"}
+                    or telemetry.budget_tripped
+                    or has_incomplete_verdict
+                )
+                else "COMPLETED"
+            )
+            stage_timings["REPORT"] = _elapsed_ms(t_rep)
+            telemetry = telemetry.model_copy(update={"stage_timings_ms": stage_timings})
+
+            return AuditReport(
+                schema_version=SCHEMA_VERSION,
+                audit_mode=self.settings.audit_mode,
+                run_id=run_id,
+                created_at=created_at,
+                app_version=__version__,
+                yasa_version=diagnostics.yasa_version,
+                target_repo_name=target_name,
+                repo_fingerprint=staging.repo_fingerprint,
+                config_fingerprint=self.settings.config_fingerprint(),
+                rule_manifest=scan_result.rule_manifest or rule_bundle.manifest,
+                playbook_hashes=playbooks.hashes,
+                run_status=final_status,
+                scan_diagnostics=diagnostics,
+                findings=findings,
+                slices_summary=slices_summary,
+                verdicts=verdicts,
+                telemetry=telemetry,
+            )
+        finally:
+            if owns_gateway and gateway is not None:
+                gateway.close()
+            staging.cleanup()

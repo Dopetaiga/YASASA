@@ -1,0 +1,156 @@
+dataset_name: real_cve_pairs_v1
+line_tolerance: 5
+cases:
+  - case_id: py_flask_cmd_archive
+    split: train
+    language: python
+    cwe_tag: CWE-78:CommandInjection
+    source_kind: local_dir
+    pre_patch_ref: cases/py_flask_cmd_archive/pre
+    post_patch_ref: cases/py_flask_cmd_archive/post
+    target_file: app/runner.py
+    target_lines: [4, 6]
+    description: Multi-file FastAPI archive route invoking subprocess.run(shell=True) before allowlisted argument list patch (CWE-78 cohort).
+
+  - case_id: py_fastapi_path_export
+    split: train
+    language: python
+    cwe_tag: CWE-22:PathTraversal
+    source_kind: local_dir
+    pre_patch_ref: cases/py_fastapi_path_export/pre
+    post_patch_ref: cases/py_fastapi_path_export/post
+    target_file: app/storage.py
+    target_lines: [4, 6]
+    description: Multi-file FastAPI export service opening untrusted relative path before basename + resolve_within_base patch (CWE-22 cohort).
+
+  - case_id: py_flask_ssrf_webhook
+    split: train
+    language: python
+    cwe_tag: CWE-918:SSRF
+    source_kind: local_dir
+    pre_patch_ref: cases/py_flask_ssrf_webhook/pre
+    post_patch_ref: cases/py_flask_ssrf_webhook/post
+    target_file: app/http_client.py
+    target_lines: [3, 5]
+    description: Multi-file webhook dispatcher forwarding user URL to urllib.request.urlopen before static channel allowlist patch (CWE-918 cohort).
+
+  - case_id: py_flask_custom_exec_arg1
+    split: train
+    language: python
+    cwe_tag: CWE-78:CommandInjection
+    source_kind: local_dir
+    pre_patch_ref: cases/py_flask_custom_exec_arg1/pre
+    post_patch_ref: cases/py_flask_custom_exec_arg1/post
+    target_file: app/service.py
+    target_lines: [4, 5]
+    description: Multi-file build service calling unmodeled custom sink exec_engine.run_job(ctx, cmd) at args=[1] (Python RSI rule-gap cohort).
+
+  - case_id: py_flask_custom_sanitized_path
+    split: train
+    language: python
+    cwe_tag: CWE-22:PathTraversal
+    source_kind: local_dir
+    pre_patch_ref: cases/py_flask_custom_sanitized_path/pre
+    post_patch_ref: cases/py_flask_custom_sanitized_path/post
+    target_file: app/storage.py
+    target_lines: [4, 6]
+    description: Multi-file template loader patched with custom cross-module sanitizer sec_guard.safe_relpath (Python RSI sanitizer & Critic cohort).
+
+  - case_id: js_express_exec_convert
+    split: train
+    language: javascript
+    cwe_tag: CWE-78:CommandInjection
+    source_kind: local_dir
+    pre_patch_ref: cases/js_express_exec_convert/pre
+    post_patch_ref: cases/js_express_exec_convert/post
+    target_file: src/runner.js
+    target_lines: [4, 6]
+    description: Multi-file Express media converter calling child_process.exec with req.query.format before execFile allowlist patch (JS CWE-78 cohort).
+
+  - case_id: ts_express_path_download
+    split: train
+    language: typescript
+    cwe_tag: CWE-22:PathTraversal
+    source_kind: local_dir
+    pre_patch_ref: cases/ts_express_path_download/pre
+    post_patch_ref: cases/ts_express_path_download/post
+    target_file: src/storage.ts
+    target_lines: [6, 8]
+    description: Multi-file Express TypeScript downloader calling fs.readFileSync(path.join(...)) before basename + assertWithinRoot patch (TS CWE-22 cohort).
+
+  - case_id: js_express_ssrf_proxy
+    split: train
+    language: javascript
+    cwe_tag: CWE-918:SSRF
+    source_kind: local_dir
+    pre_patch_ref: cases/js_express_ssrf_proxy/pre
+    post_patch_ref: cases/js_express_ssrf_proxy/post
+    target_file: src/httpClient.js
+    target_lines: [1, 3]
+    description: Multi-file Express preview proxy forwarding req.query.url to fetch before static upstream map patch (JS CWE-918 cohort).
+
+  - case_id: ts_express_custom_shell_arg1
+    split: train
+    language: typescript
+    cwe_tag: CWE-78:CommandInjection
+    source_kind: local_dir
+    pre_patch_ref: cases/ts_express_custom_shell_arg1/pre
+    post_patch_ref: cases/ts_express_custom_shell_arg1/post
+    target_file: src/service.ts
+    target_lines: [4, 6]
+    description: Multi-file Express TS task runner calling unmodeled custom sink shellBridge.invoke(ctx, rawCmd) at args=[1] (JS/TS RSI rule-gap cohort).
+
+  - case_id: js_express_eval_expr
+    split: train
+    language: javascript
+    cwe_tag: CWE-94:CodeInjection
+    source_kind: local_dir
+    pre_patch_ref: cases/js_express_eval_expr/pre
+    post_patch_ref: cases/js_express_eval_expr/post
+    target_file: src/evaluator.js
+    target_lines: [1, 3]
+    description: Multi-file Express formula service invoking eval(req.body.expr) before static operator table patch (JS CWE-94 cohort).
+
+  - case_id: py_fastapi_custom_exec_holdout
+    split: holdout
+    language: python
+    cwe_tag: CWE-78:CommandInjection
+    source_kind: local_dir
+    pre_patch_ref: cases/py_fastapi_custom_exec_holdout/pre
+    post_patch_ref: cases/py_fastapi_custom_exec_holdout/post
+    target_file: app/service.py
+    target_lines: [4, 5]
+    description: Holdout multi-file FastAPI mirror sync calling exec_engine.run_job(ctx, cmd) at args=[1] for Python RSI generalization verification.
+
+  - case_id: py_flask_path_middleware_guard
+    split: holdout
+    language: python
+    cwe_tag: CWE-22:PathTraversal
+    source_kind: local_dir
+    pre_patch_ref: cases/py_flask_path_middleware_guard/pre
+    post_patch_ref: cases/py_flask_path_middleware_guard/post
+    target_file: app/plugin_loader.py
+    target_lines: [4, 6]
+    description: Holdout 5-module plugin loader patched via cross-module middleware.path_guard allowlist for search_code & FastCodeLocator verification.
+
+  - case_id: ts_express_custom_shell_holdout
+    split: holdout
+    language: typescript
+    cwe_tag: CWE-78:CommandInjection
+    source_kind: local_dir
+    pre_patch_ref: cases/ts_express_custom_shell_holdout/pre
+    post_patch_ref: cases/ts_express_custom_shell_holdout/post
+    target_file: src/service.ts
+    target_lines: [4, 6]
+    description: Holdout multi-file Express TS report generator calling shellBridge.invoke(ctx, cmd) at args=[1] for JS/TS RSI generalization verification.
+
+  - case_id: js_express_path_static_guard
+    split: holdout
+    language: javascript
+    cwe_tag: CWE-22:PathTraversal
+    source_kind: local_dir
+    pre_patch_ref: cases/js_express_path_static_guard/pre
+    post_patch_ref: cases/js_express_path_static_guard/post
+    target_file: src/storage.js
+    target_lines: [6, 8]
+    description: Holdout 5-module Express static loader patched via middleware/staticGuard.resolveSafeAsset for Critic falsification precision verification.

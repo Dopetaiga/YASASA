@@ -1,0 +1,750 @@
+{
+  "$defs": {
+    "AuditVerdict": {
+      "additionalProperties": false,
+      "properties": {
+        "finding_id": {
+          "title": "Finding Id",
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "HIGH_CONFIDENCE",
+            "FALSE_POSITIVE",
+            "NEEDS_REVIEW_UNVERIFIED",
+            "BUDGET_SKIPPED",
+            "LLM_ERROR"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "confidence": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Confidence"
+        },
+        "falsification_summary": {
+          "anyOf": [
+            {
+              "pattern": "\\S",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Falsification Summary"
+        },
+        "remediation_suggestion": {
+          "anyOf": [
+            {
+              "pattern": "\\S",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Remediation Suggestion"
+        },
+        "model_used": {
+          "anyOf": [
+            {
+              "pattern": "\\S",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Model Used"
+        },
+        "error_reason": {
+          "anyOf": [
+            {
+              "pattern": "\\S",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Error Reason"
+        },
+        "evidence": {
+          "items": {
+            "$ref": "#/$defs/EvidenceCitation"
+          },
+          "title": "Evidence",
+          "type": "array"
+        },
+        "checklist": {
+          "items": {
+            "$ref": "#/$defs/ChecklistItem"
+          },
+          "title": "Checklist",
+          "type": "array"
+        },
+        "verification_status": {
+          "enum": [
+            "PASSED",
+            "FAILED",
+            "NOT_APPLICABLE"
+          ],
+          "title": "Verification Status",
+          "type": "string"
+        },
+        "hallucination_rejected": {
+          "default": false,
+          "title": "Hallucination Rejected",
+          "type": "boolean"
+        },
+        "cache_hit": {
+          "default": false,
+          "title": "Cache Hit",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "finding_id",
+        "status",
+        "evidence",
+        "checklist",
+        "verification_status"
+      ],
+      "title": "AuditVerdict",
+      "type": "object"
+    },
+    "ChecklistItem": {
+      "additionalProperties": false,
+      "properties": {
+        "question": {
+          "title": "Question",
+          "type": "string"
+        },
+        "file_path": {
+          "title": "File Path",
+          "type": "string"
+        },
+        "line": {
+          "minimum": 1,
+          "title": "Line",
+          "type": "integer"
+        },
+        "expected_if_vulnerable": {
+          "enum": [
+            "YES",
+            "NO"
+          ],
+          "title": "Expected If Vulnerable",
+          "type": "string"
+        }
+      },
+      "required": [
+        "question",
+        "file_path",
+        "line",
+        "expected_if_vulnerable"
+      ],
+      "title": "ChecklistItem",
+      "type": "object"
+    },
+    "EvidenceCitation": {
+      "additionalProperties": false,
+      "properties": {
+        "file_path": {
+          "title": "File Path",
+          "type": "string"
+        },
+        "start_line": {
+          "minimum": 1,
+          "title": "Start Line",
+          "type": "integer"
+        },
+        "end_line": {
+          "minimum": 1,
+          "title": "End Line",
+          "type": "integer"
+        },
+        "symbol_or_quote": {
+          "title": "Symbol Or Quote",
+          "type": "string"
+        },
+        "reason": {
+          "title": "Reason",
+          "type": "string"
+        },
+        "verified": {
+          "default": false,
+          "title": "Verified",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "file_path",
+        "start_line",
+        "end_line",
+        "symbol_or_quote",
+        "reason"
+      ],
+      "title": "EvidenceCitation",
+      "type": "object"
+    },
+    "NormalizedFinding": {
+      "additionalProperties": false,
+      "properties": {
+        "finding_id": {
+          "title": "Finding Id",
+          "type": "string"
+        },
+        "checker_id": {
+          "title": "Checker Id",
+          "type": "string"
+        },
+        "rule_name": {
+          "title": "Rule Name",
+          "type": "string"
+        },
+        "cwe_tag": {
+          "title": "Cwe Tag",
+          "type": "string"
+        },
+        "entrypoint_file": {
+          "title": "Entrypoint File",
+          "type": "string"
+        },
+        "entrypoint_func": {
+          "title": "Entrypoint Func",
+          "type": "string"
+        },
+        "entrypoint_attr": {
+          "title": "Entrypoint Attr",
+          "type": "string"
+        },
+        "sink_file": {
+          "title": "Sink File",
+          "type": "string"
+        },
+        "sink_line": {
+          "minimum": 1,
+          "title": "Sink Line",
+          "type": "integer"
+        },
+        "duplicate_count": {
+          "default": 1,
+          "exclusiveMinimum": 0,
+          "title": "Duplicate Count",
+          "type": "integer"
+        },
+        "hops": {
+          "items": {
+            "$ref": "#/$defs/TraceHop"
+          },
+          "title": "Hops",
+          "type": "array"
+        }
+      },
+      "required": [
+        "finding_id",
+        "checker_id",
+        "rule_name",
+        "cwe_tag",
+        "entrypoint_file",
+        "entrypoint_func",
+        "entrypoint_attr",
+        "sink_file",
+        "sink_line",
+        "hops"
+      ],
+      "title": "NormalizedFinding",
+      "type": "object"
+    },
+    "RuleManifest": {
+      "additionalProperties": false,
+      "properties": {
+        "rule_files": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Rule Files",
+          "type": "array"
+        },
+        "rule_bundle_hash": {
+          "title": "Rule Bundle Hash",
+          "type": "string"
+        }
+      },
+      "required": [
+        "rule_files",
+        "rule_bundle_hash"
+      ],
+      "title": "RuleManifest",
+      "type": "object"
+    },
+    "RunTelemetry": {
+      "additionalProperties": false,
+      "properties": {
+        "stage_timings_ms": {
+          "additionalProperties": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title": "Stage Timings Ms",
+          "type": "object"
+        },
+        "llm_calls_used": {
+          "minimum": 0,
+          "title": "Llm Calls Used",
+          "type": "integer"
+        },
+        "llm_calls_limit": {
+          "minimum": 0,
+          "title": "Llm Calls Limit",
+          "type": "integer"
+        },
+        "tokens_by_tier": {
+          "additionalProperties": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title": "Tokens By Tier",
+          "type": "object"
+        },
+        "usage_status": {
+          "enum": [
+            "actual",
+            "mixed",
+            "estimated",
+            "none"
+          ],
+          "title": "Usage Status",
+          "type": "string"
+        },
+        "cache_hits": {
+          "minimum": 0,
+          "title": "Cache Hits",
+          "type": "integer"
+        },
+        "cache_misses": {
+          "minimum": 0,
+          "title": "Cache Misses",
+          "type": "integer"
+        },
+        "hallucination_rejected_count": {
+          "minimum": 0,
+          "title": "Hallucination Rejected Count",
+          "type": "integer"
+        },
+        "budget_tripped": {
+          "title": "Budget Tripped",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "stage_timings_ms",
+        "llm_calls_used",
+        "llm_calls_limit",
+        "tokens_by_tier",
+        "usage_status",
+        "cache_hits",
+        "cache_misses",
+        "hallucination_rejected_count",
+        "budget_tripped"
+      ],
+      "title": "RunTelemetry",
+      "type": "object"
+    },
+    "ScanDiagnostics": {
+      "additionalProperties": false,
+      "properties": {
+        "run_status": {
+          "enum": [
+            "COMPLETED",
+            "PARTIAL",
+            "TIMED_OUT",
+            "ENGINE_ERROR",
+            "INVALID_OUTPUT",
+            "CONFIG_ERROR"
+          ],
+          "title": "Run Status",
+          "type": "string"
+        },
+        "yasa_exit_code": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Yasa Exit Code"
+        },
+        "yasa_version": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Yasa Version"
+        },
+        "excluded_dirs": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Excluded Dirs",
+          "type": "array"
+        },
+        "skipped_symlinks": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Skipped Symlinks",
+          "type": "object"
+        },
+        "parse_failures": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Parse Failures",
+          "type": "object"
+        },
+        "files_scanned": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Files Scanned"
+        },
+        "entrypoints_count": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Entrypoints Count"
+        },
+        "sources_count": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Sources Count"
+        },
+        "sinks_count": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Sinks Count"
+        },
+        "mem_limit_env_mb": {
+          "exclusiveMinimum": 0,
+          "title": "Mem Limit Env Mb",
+          "type": "integer"
+        },
+        "timeout_seconds": {
+          "exclusiveMinimum": 0,
+          "title": "Timeout Seconds",
+          "type": "integer"
+        },
+        "timed_out": {
+          "title": "Timed Out",
+          "type": "boolean"
+        },
+        "log_excerpt": {
+          "title": "Log Excerpt",
+          "type": "string"
+        },
+        "warnings": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Warnings",
+          "type": "array"
+        }
+      },
+      "required": [
+        "run_status",
+        "yasa_exit_code",
+        "yasa_version",
+        "excluded_dirs",
+        "skipped_symlinks",
+        "parse_failures",
+        "files_scanned",
+        "entrypoints_count",
+        "sources_count",
+        "sinks_count",
+        "mem_limit_env_mb",
+        "timeout_seconds",
+        "timed_out",
+        "log_excerpt",
+        "warnings"
+      ],
+      "title": "ScanDiagnostics",
+      "type": "object"
+    },
+    "SliceSummary": {
+      "additionalProperties": false,
+      "properties": {
+        "finding_id": {
+          "title": "Finding Id",
+          "type": "string"
+        },
+        "files_included": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Files Included",
+          "type": "array"
+        },
+        "char_count": {
+          "maximum": 12000,
+          "minimum": 0,
+          "title": "Char Count",
+          "type": "integer"
+        },
+        "estimated_tokens": {
+          "minimum": 0,
+          "title": "Estimated Tokens",
+          "type": "integer"
+        },
+        "truncated": {
+          "title": "Truncated",
+          "type": "boolean"
+        },
+        "compression_ratio": {
+          "minimum": 0,
+          "title": "Compression Ratio",
+          "type": "number"
+        },
+        "fallback_mode": {
+          "enum": [
+            "ast",
+            "line_window"
+          ],
+          "title": "Fallback Mode",
+          "type": "string"
+        },
+        "notes": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Notes",
+          "type": "array"
+        }
+      },
+      "required": [
+        "finding_id",
+        "files_included",
+        "char_count",
+        "estimated_tokens",
+        "truncated",
+        "compression_ratio",
+        "fallback_mode",
+        "notes"
+      ],
+      "title": "SliceSummary",
+      "type": "object"
+    },
+    "TraceHop": {
+      "additionalProperties": false,
+      "properties": {
+        "file_path": {
+          "title": "File Path",
+          "type": "string"
+        },
+        "start_line": {
+          "minimum": 1,
+          "title": "Start Line",
+          "type": "integer"
+        },
+        "end_line": {
+          "minimum": 1,
+          "title": "End Line",
+          "type": "integer"
+        },
+        "snippet": {
+          "title": "Snippet",
+          "type": "string"
+        },
+        "role": {
+          "title": "Role",
+          "type": "string"
+        }
+      },
+      "required": [
+        "file_path",
+        "start_line",
+        "end_line",
+        "snippet",
+        "role"
+      ],
+      "title": "TraceHop",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "default": "1.0",
+      "enum": [
+        "1.0-draft",
+        "1.0"
+      ],
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "run_id": {
+      "title": "Run Id",
+      "type": "string"
+    },
+    "created_at": {
+      "format": "date-time",
+      "title": "Created At",
+      "type": "string"
+    },
+    "app_version": {
+      "title": "App Version",
+      "type": "string"
+    },
+    "yasa_version": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Yasa Version"
+    },
+    "target_repo_name": {
+      "title": "Target Repo Name",
+      "type": "string"
+    },
+    "repo_fingerprint": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Repo Fingerprint"
+    },
+    "config_fingerprint": {
+      "title": "Config Fingerprint",
+      "type": "string"
+    },
+    "rule_manifest": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RuleManifest"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "playbook_hashes": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "title": "Playbook Hashes",
+      "type": "object"
+    },
+    "run_status": {
+      "enum": [
+        "COMPLETED",
+        "PARTIAL",
+        "TIMED_OUT",
+        "ENGINE_ERROR",
+        "INVALID_OUTPUT",
+        "CONFIG_ERROR"
+      ],
+      "title": "Run Status",
+      "type": "string"
+    },
+    "scan_diagnostics": {
+      "$ref": "#/$defs/ScanDiagnostics"
+    },
+    "findings": {
+      "items": {
+        "$ref": "#/$defs/NormalizedFinding"
+      },
+      "title": "Findings",
+      "type": "array"
+    },
+    "slices_summary": {
+      "items": {
+        "$ref": "#/$defs/SliceSummary"
+      },
+      "title": "Slices Summary",
+      "type": "array"
+    },
+    "verdicts": {
+      "items": {
+        "$ref": "#/$defs/AuditVerdict"
+      },
+      "title": "Verdicts",
+      "type": "array"
+    },
+    "telemetry": {
+      "$ref": "#/$defs/RunTelemetry"
+    }
+  },
+  "required": [
+    "run_id",
+    "created_at",
+    "app_version",
+    "yasa_version",
+    "target_repo_name",
+    "repo_fingerprint",
+    "config_fingerprint",
+    "rule_manifest",
+    "playbook_hashes",
+    "run_status",
+    "scan_diagnostics",
+    "findings",
+    "slices_summary",
+    "verdicts",
+    "telemetry"
+  ],
+  "title": "AuditReport",
+  "type": "object"
+}

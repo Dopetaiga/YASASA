@@ -1,0 +1,148 @@
+[
+  {
+    "checkerIds": [
+      "taint_flow_python_input"
+    ],
+    "entrypoints": [],
+    "sources": {
+      "TaintSource": []
+    },
+    "sinks": {
+      "FuncCallTaintSink": [
+        {
+          "fsig": "os.system",
+          "args": [0],
+          "attribute": "CWE-78:CommandInjection"
+        },
+        {
+          "fsig": "os.popen",
+          "args": [0],
+          "attribute": "CWE-78:CommandInjection"
+        },
+        {
+          "fsig": "subprocess.run",
+          "args": [0],
+          "attribute": "CWE-78:CommandInjection"
+        },
+        {
+          "fsig": "subprocess.Popen",
+          "args": [0],
+          "attribute": "CWE-78:CommandInjection"
+        },
+        {
+          "fsig": "subprocess.call",
+          "args": [0],
+          "attribute": "CWE-78:CommandInjection"
+        },
+        {
+          "fsig": "subprocess.check_call",
+          "args": [0],
+          "attribute": "CWE-78:CommandInjection"
+        },
+        {
+          "fsig": "subprocess.check_output",
+          "args": [0],
+          "attribute": "CWE-78:CommandInjection"
+        },
+        {
+          "fsig": "open",
+          "args": [0],
+          "attribute": "CWE-22:PathTraversal"
+        },
+        {
+          "fsig": "io.open",
+          "args": [0],
+          "attribute": "CWE-22:PathTraversal"
+        },
+        {
+          "fsig": "pathlib.Path.open",
+          "args": ["*"],
+          "attribute": "CWE-22:PathTraversal"
+        },
+        {
+          "fsig": "pathlib.Path.read_text",
+          "args": ["*"],
+          "attribute": "CWE-22:PathTraversal"
+        },
+        {
+          "fsig": "pathlib.Path.read_bytes",
+          "args": ["*"],
+          "attribute": "CWE-22:PathTraversal"
+        },
+        {
+          "fsig": "urllib.request.urlopen",
+          "args": [0],
+          "attribute": "CWE-918:SSRF"
+        },
+        {
+          "fsig": "requests.get",
+          "args": [0],
+          "attribute": "CWE-918:SSRF"
+        },
+        {
+          "fsig": "requests.post",
+          "args": [0],
+          "attribute": "CWE-918:SSRF"
+        },
+        {
+          "fsig": "requests.request",
+          "args": [1],
+          "attribute": "CWE-918:SSRF"
+        },
+        {
+          "fsig": "httpx.get",
+          "args": [0],
+          "attribute": "CWE-918:SSRF"
+        },
+        {
+          "fsig": "httpx.post",
+          "args": [0],
+          "attribute": "CWE-918:SSRF"
+        },
+        {
+          "fsig": "httpx.request",
+          "args": [1],
+          "attribute": "CWE-918:SSRF"
+        },
+        {
+          "fsig": "urllib3.PoolManager.request",
+          "args": [1],
+          "attribute": "CWE-918:SSRF"
+        },
+        {
+          "fsig": "urllib3.request",
+          "args": [1],
+          "attribute": "CWE-918:SSRF"
+        },
+        {
+          "fsig": "aiohttp.ClientSession.get",
+          "args": [0],
+          "attribute": "CWE-918:SSRF"
+        },
+        {
+          "fsig": "aiohttp.ClientSession.post",
+          "args": [0],
+          "attribute": "CWE-918:SSRF"
+        },
+        {
+          "fsig": "aiohttp.ClientSession.request",
+          "args": [1],
+          "attribute": "CWE-918:SSRF"
+        }
+      ]
+    },
+    "sanitizers": {
+      "TaintSanitizer": [
+        {
+          "fsig": "shlex.quote"
+        },
+        {
+          "fsig": "os.path.basename"
+        },
+        {
+          "fsig": "urllib.parse.quote"
+        }
+      ]
+    }
+  }
+]

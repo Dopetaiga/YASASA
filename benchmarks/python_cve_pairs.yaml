@@ -1,0 +1,41 @@
+# Public open-source Python CVE pair manifest template (70% train / 30% holdout).
+# Populate local mirror paths in repo_url before running offline git_commit evaluation,
+# or expand to 12-20 authorized historical CVE commit pairs for reproducible server experiments.
+dataset_name: python_cve_pairs_template
+line_tolerance: 5
+cases:
+  - case_id: cve-example-train-cmd
+    split: train
+    cwe_tag: CWE-78:CommandInjection
+    source_kind: git_commit
+    repo_url: /path/to/local/mirror/example-python-app
+    pre_patch_ref: "0000000000000000000000000000000000000001"
+    post_patch_ref: "0000000000000000000000000000000000000002"
+    target_file: src/example/runner.py
+    target_lines: [40, 48]
+    include_subdirs: [src/example]
+    description: Template train entry for historical Python CWE-78 CVE commit pair.
+
+  - case_id: cve-example-train-path
+    split: train
+    cwe_tag: CWE-22:PathTraversal
+    source_kind: git_commit
+    repo_url: /path/to/local/mirror/example-python-web
+    pre_patch_ref: "0000000000000000000000000000000000000003"
+    post_patch_ref: "0000000000000000000000000000000000000004"
+    target_file: src/web/files.py
+    target_lines: [18, 26]
+    include_subdirs: [src/web]
+    description: Template train entry for historical Python CWE-22 CVE commit pair.
+
+  - case_id: cve-example-holdout-ssrf
+    split: holdout
+    cwe_tag: CWE-918:SSRF
+    source_kind: git_commit
+    repo_url: /path/to/local/mirror/example-python-fetcher
+    pre_patch_ref: "0000000000000000000000000000000000000005"
+    post_patch_ref: "0000000000000000000000000000000000000006"
+    target_file: src/fetcher/http_client.py
+    target_lines: [52, 60]
+    include_subdirs: [src/fetcher]
+    description: Template holdout entry for historical Python CWE-918 CVE commit pair.

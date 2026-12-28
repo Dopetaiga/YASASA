@@ -1,0 +1,158 @@
+{
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "name": "YASA-Engine",
+          "rules": [
+            {
+              "id": "CWE-78:CommandInjection",
+              "properties": {
+                "checkerId": "taint_flow_python_input",
+                "cwe": "CWE-78:CommandInjection"
+              }
+            }
+          ]
+        }
+      },
+      "results": [
+        {
+          "ruleId": "CWE-78:CommandInjection",
+          "properties": {
+            "checkerId": "taint_flow_python_input",
+            "ruleName": "python_cmd_injection",
+            "cweTag": "CWE-78:CommandInjection",
+            "entrypoint": {
+              "filePath": "app/routes.py",
+              "functionName": "run_ping",
+              "attribute": "fullCallGraphMade"
+            }
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": { "uri": "app/helper.py" },
+                "region": {
+                  "startLine": 12,
+                  "endLine": 12,
+                  "snippet": { "text": "os.system(cmd)" }
+                }
+              }
+            }
+          ],
+          "codeFlows": [
+            {
+              "threadFlows": [
+                {
+                  "locations": [
+                    {
+                      "location": {
+                        "message": { "text": "Source: request query param host" },
+                        "physicalLocation": {
+                          "artifactLocation": { "uri": "app/routes.py" },
+                          "region": {
+                            "startLine": 8,
+                            "endLine": 8,
+                            "snippet": { "text": "def run_ping(host: str):" }
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "location": {
+                        "message": { "text": "Sink: os.system(cmd)" },
+                        "physicalLocation": {
+                          "artifactLocation": { "uri": "app/helper.py" },
+                          "region": {
+                            "startLine": 12,
+                            "endLine": 12,
+                            "snippet": { "text": "os.system(cmd)" }
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "ruleId": "CWE-78:CommandInjection",
+          "properties": {
+            "checkerId": "taint_flow_python_input",
+            "ruleName": "python_cmd_injection",
+            "cweTag": "CWE-78:CommandInjection",
+            "entrypoint": {
+              "filePath": "app/routes.py",
+              "functionName": "run_ping",
+              "attribute": "HTTP"
+            }
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": { "uri": "app/helper.py" },
+                "region": {
+                  "startLine": 12,
+                  "endLine": 12,
+                  "snippet": { "text": "os.system(cmd)" }
+                }
+              }
+            }
+          ],
+          "codeFlows": [
+            {
+              "threadFlows": [
+                {
+                  "locations": [
+                    {
+                      "location": {
+                        "message": { "text": "Source: FastAPI route parameter host" },
+                        "physicalLocation": {
+                          "artifactLocation": { "uri": "app/routes.py" },
+                          "region": {
+                            "startLine": 8,
+                            "endLine": 8,
+                            "snippet": { "text": "def run_ping(host: str):" }
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "location": {
+                        "message": { "text": "Call: execute_host(host)" },
+                        "physicalLocation": {
+                          "artifactLocation": { "uri": "app/routes.py" },
+                          "region": {
+                            "startLine": 10,
+                            "endLine": 10,
+                            "snippet": { "text": "return execute_host(host)" }
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "location": {
+                        "message": { "text": "Sink: os.system(cmd)" },
+                        "physicalLocation": {
+                          "artifactLocation": { "uri": "app/helper.py" },
+                          "region": {
+                            "startLine": 12,
+                            "endLine": 12,
+                            "snippet": { "text": "os.system(cmd)" }
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

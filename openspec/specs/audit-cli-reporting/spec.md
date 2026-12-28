@@ -1,0 +1,96 @@
+# audit-cli-reporting Specification
+
+## Purpose
+
+提供简洁、可脚本化的命令行入口（`yasa-agent`）与自包含 Markdown / 静态 HTML 审计报告渲染能力，使本地 WSL2 开发者与后续远端 Linux 服务器上的复现者能够一键完成单仓静态安全审计并审阅高置信结果与成本账单。
+
+## Requirements
+
+### Requirement: 配置优先级与离线自检
+系统 MUST 逐项按 `CLI > 环境变量 > YAML > 默认值` 合并配置。`yasa-agent doctor` 支持 `--language`，默认离线检查本地工具、执行权限、对应语言规则包与配置结构（JS/TS 不要求 `uast4py`），仅显式 `--check-api` 且本地全过时才允许网络探测。`doctor --config` MUST 委托拆分整数与字符串实验字段的加载器兼容混合 YAML（含 `proposer_mode`、`evolve_agent_max_steps` 与 4 项预算键），保持 `extra="forbid"` 拒绝未知字段并脱敏校验错误。支持 CLI 端点覆盖，且每次执行 `yasa` 须使用独立临时 `cwd` 与最小环境变量白名单。
+
+#### Scenario: 默认或显式离线自检
+- **WHEN** 本地依赖可用，未设置云端 Key，用户执行 `doctor`、`doctor --offline` 或 `doctor --language typescript`
+- **THEN** CLI MUST 输出本地检查结果并以 0 退出，JS/TS 模式下跳过 `uast4py` 必选校验并校验 `js_ts_mvp_cwe.json`，标记网络检查已跳过，不发请求，原仓及调用者目录均无新增 `logs/`
+
+#### Scenario: 使用混合审计与实验配置 YAML 运行自检
+- **WHEN** 用户传入同时包含 `fast`/`strong`、`sink_fallback_mode`、`max_fallback_candidates`、`proposer_mode`、`evolve_agent_max_steps` 与 4 项预算键的配置文件及对应 `YASA_AGENT_*` 环境变量运行 `yasa-agent doctor --config <yaml>`
+- **THEN** CLI MUST 按整数与字符串字段集合精确拆分校验，不因字符串型 `proposer_mode` 触发整数解析错误或 `extra_forbidden`；若含未知字段或非法值（如 `bool` 或 `0`）MUST 以退出码 2 拒绝且终端不回显凭据
+
+#### Scenario: 显式检查本地兼容端点
+- **WHEN** 用户执行 `doctor --check-api`，通过 CLI 参数指定免鉴权本地端点覆盖环境变量或 YAML；或本地工具/规则检查失败同时传入 `--check-api`
+- **THEN** 本地检查通过时 CLI MUST 只探测 CLI 指定端点（以无源码探活方式）并以 0/2 反映结果；本地检查任一项失败时 MUST 在发出任何网络请求前中止并以 2 退出
+
+#### Scenario: 依赖缺失或参数冲突
+- **WHEN** Python 模式下 `uast4py` 不可执行、`yasa` 不可执行、规则或配置结构无效，或同时指定 `--offline` 与 `--check-api`
+- **THEN** CLI MUST 在发出请求前列出脱敏失败项和修复提示，以 2 退出
+
+### Requirement: 审计输出与退出码
+系统 MUST 支持 `yasa-agent audit <target_path> --output <report_dir>`，除既有参数外新增 `--max-tools-per-turn`（`1..16`，默认 `8`）与三态 `--enable-locator` / `--no-locator`（缺省不覆盖环境变量或 YAML）；`eval` 支持 6 路 `--baseline` 与 `--round-n-rule`；`evolve` 支持 `--proposer-mode` 与 `--evolve-agent-max-steps`。写出前 MUST 拒绝链接或落入目标仓内的 `output_dir`。退出码为 0 成功、1 内部错误、2 配置错误、3 引擎失败/超时、4 部分完成、5 写入失败。
+
+#### Scenario: 运行完成或异常终止
+- **WHEN** 命令得到运行状态且报告成功写出（含双通道 `--sink-fallback`、JS/TS 审计、`--shard-by-subdir`、`--max-tools-per-turn`、`--enable-locator` 或 `--proposer-mode agent` 进化）
+- **THEN** CLI MUST 将 `COMPLETED` 映射到 0（与告警数无关），`CONFIG_ERROR` 映射到 2，`ENGINE_ERROR`、`TIMED_OUT`、`INVALID_OUTPUT` 映射到 3，`PARTIAL`（含单分片/全量超时补盲）映射到 4，未归类内部错误或运行期脱敏异常退出 1；4 份历史冻结 Schema 文件字节 SHA-256 保持零变化
+
+#### Scenario: 通过 CLI 控制单轮工具上限与三态分层定位开关
+- **WHEN** 用户执行 `yasa-agent audit <target> --output <dir> --max-tools-per-turn 6 --enable-locator`，或省略开关以保留 YAML 中的 `enable_fast_locator: true`，或传入非法值 `--max-tools-per-turn 0` / `99`
+- **THEN** 显式 CLI 参数 MUST 覆盖环境变量与 YAML，省略三态开关 MUST 不覆盖下层配置，`doctor --config` 同步校验新增整型与布尔键并严拒整数位 `bool`；非法值 MUST 以退出码 2 拒绝且终端不回显凭据
+
+#### Scenario: 输出目录落入目标仓内被前置拦截
+- **WHEN** 用户将 `--output` 指向目标仓库目录或其子目录，或 `--output` 自身为符号链接
+- **THEN** CLI MUST 在写入任何报告或诊断文件前拒绝该输出目录并以退出码 2 退出，不得在目标仓内创建目录或诊断报告，原仓完整指纹保持不变
+
+#### Scenario: 报告目录不可写
+- **WHEN** 合法输出目录内任一报告或草稿文件写入失败
+- **THEN** CLI MUST 优先退出 5，在终端保留原运行状态和脱敏错误说明，不宣称输出完整
+
+### Requirement: 自包含 Markdown 与静态 HTML 报告
+系统 MUST 生成无需外网资源加载即可离线打开的自包含 `audit_report.md` 与 `audit_report.html`，报告内容必须按清晰分区呈现：执行摘要、高置信告警（按置信度排序，含完整污点路径、源码锚点、2 分钟是非核对清单、防御性修复建议）、已排除/降级告警折叠明细、扫描覆盖健康度（含 `uast4py` 解析失败文件与是否触发超时/预算熔断）、以及分层模型 Token 与缓存命中账单。
+
+#### Scenario: 存在高置信告警的报告渲染
+- **WHEN** 审计产出至少 1 条 `HIGH_CONFIDENCE` 告警与若干条 `FALSE_POSITIVE` 告警
+- **THEN** 报告 MUST 将 `HIGH_CONFIDENCE` 置顶展示完整证据链与 2 分钟核对清单，将 `FALSE_POSITIVE` 归入次级折叠明细区，且 HTML 文件不依赖任何外部 CDN 链接
+
+#### Scenario: 发生解析失败或预算熔断时的显著提示
+- **WHEN** 本次扫描的 `parse_failures` 或 `skipped_symlinks` 非空，或运行状态非 `COMPLETED`，包括 `INVALID_OUTPUT`、超时、模型错误或预算熔断
+- **THEN** 报告顶部执行摘要 MUST 展示显眼的覆盖度告警提示，列出已知受影响范围及原因，未知范围明确标注未知，避免产生“零告警即完全安全”的误解
+
+### Requirement: 不可信内容转义与凭据保护
+系统 MUST 对目标源码、文件名、模型输出与错误内容统一防护。HTML 使用 Jinja2 `autoescape=True`，禁止不可信内容绕过转义。Markdown 转义原始 HTML，安全处理代码围栏。所有报告、日志、缓存及终端输出均须在写出前脱敏，禁止写入 API Key 或认证头。
+
+#### Scenario: 内容包含脚本、围栏与模拟凭据
+- **WHEN** 输入含 `<script>`、连续反引号或认证头回显
+- **THEN** HTML MUST 仅显示转义文本，Markdown 的代码围栏须长于内容中最长的同类连续定界符，所有输出与日志均不得含模拟密钥或认证头
+
+### Requirement: 可机读结构化结果导出
+系统 MUST 严格版本化分离历史 `AuditReportV1`（`1.0`）、`AuditReportV11`（`1.1`，仅允许旧 5 项 `ToolName`）与新版 `AuditReport`（`1.2`，扩展 `ToolName` 含 `"search_code"`、`"locate_code_context"`），保持 `audit_report_v1.0.schema.json` 与 `audit_report_v1.1.schema.json` 字节 SHA-256 零改动。开发期默认输出 `"1.2-draft"`，双必过门禁通过后于 6.4 冻结为 `"1.2"` 并复跑完整端到端回归。
+
+#### Scenario: 完整结果或诊断报告往返
+- **WHEN** 下游通过 `parse_audit_report_json()` 与 `sanitize_report()` 分别读取历史 `"1.0"`、`"1.1"` 与新版 `"1.2"` 审计报告并往返序列化
+- **THEN** 历史 `"1.0"` 与 `"1.1"` MUST 保持各自原结构且 `"1.1"` 严拒新工具名；新版 `"1.2"` MUST 完整保留新增工具轨迹（`line_range` 合法元组）与 `extra="forbid"` 约束；启动失败导致的未知值按契约为 `null` 并在诊断解释
+
+#### Scenario: 归档前独立冻结 1.1 契约并复跑全量回归
+- **WHEN** 既有 `1.0/1.1` 历史冻结文件字节 SHA-256 核验无变更，且 Change 6 的冻结前离线回归 6.1 与 WSL2 真机集成 6.2 均实际执行、全部 `PASSED` 且 0 skipped
+- **THEN** 冻结任务 6.4 将新版 `AuditReport` 默认版本冻结为 `"1.2"`、将 `"1.2"` 加入 `FROZEN_AUDIT_REPORT_VERSIONS`、导出 `artifacts/schemas/audit_report_v1.2.schema.json`，并强制复跑冻结后完整 6 路消融、披露打包、离线回归与 WSL2 真机回归全部通过
+
+### Requirement: 面向开源社区的防御性披露草稿导出
+系统 MUST 在 `yasa-agent audit` 提供默认关闭的 `--emit-advisories` 选项。仅当显式启用时，系统在 `<output_dir>/advisories/<finding_id>.md` 为严格合格的高置信已验真非 `single_pass_llm` 告警生成脱敏防御性草稿，严禁自动提交或含攻击载荷。文件名须为 16 位十六进制，经固定 `dir_fd`（`O_NOFOLLOW`）原子写入。
+
+#### Scenario: 严格筛选并安全写出社区草稿
+- **WHEN** 显式启用 `--emit-advisories`，审计产出 1 条满足 `HIGH_CONFIDENCE`、`verification_status="PASSED"`、`hallucination_rejected=False`、非空 `verified=True` 引用且对应 `NormalizedFinding` 满足 `checker_id != "single_pass_llm"` 与 `entrypoint_attr != "single_pass_llm"` 的告警，另有曾触发幻觉拒绝、来自 `single_pass_llm`、`NEEDS_REVIEW_UNVERIFIED` 与 `FALSE_POSITIVE` 的条目
+- **THEN** `<output_dir>/advisories/` MUST 仅写出第 1 条严格合格告警对应的 Markdown 草稿（含静态数据流证据链、2 分钟核对清单、防御性修复建议与透明度声明，不含非白名单文件源码），动态转义围栏并先脱敏后落盘；`audit_report.md` 与 `audit_report.html` 提供到该草稿的相对索引
+
+#### Scenario: 默认关闭或非法 finding_id 拦截
+- **WHEN** 未传 `--emit-advisories`，或导入报告中存在含 `../`、重复 ID 或非十六进制的 `finding_id`，或 `advisories` 目录为符号链接
+- **THEN** 默认不生成 `advisories/` 目录；遇到非法 ID 或链接目录 MUST 拒绝写出并抛出 `ReportWriteError`（CLI 退出 5），绝不写出 `<output_dir>/advisories/` 之外的文件
+
+### Requirement: 离线防御性披露与上游反哺打包命令
+系统 MUST 提供纯离线、只读输入、零网络的 `yasa-agent package-disclosure --report <audit_report.json> --output <bundle_dir>` 命令（可选 `--eval-report`、`--upstream-leads`、`--target-root`）。命令 MUST 逐分量校验所有输入与输出路径无符号链接，要求 `--output` 尚不存在且不与输入目录或 `--target-root` 重叠，仅接受受限普通文件与冻结版报告（先校验 `finding_id` 唯一性与引用完整性），全量内存脱敏并经 `contains_unredacted_credential()` 复检后整包暂存单次 `os.rename` 原子发布（`manifest.json` 排除自身），严禁自动提交或含攻击载荷。
+
+#### Scenario: 正常打包严格合格告警、空合格集合、消融摘要与上游线索
+- **WHEN** 用户传入冻结 `AuditReport`（含 1 条严格合格 `HIGH_CONFIDENCE` 已验真非 `single_pass_llm` 条目、1 条 `hallucination_rejected=True` 条目与 1 条 `single_pass_llm` 条目；或合格集合为空）、冻结 `EvalReport`、`--upstream-leads` 普通 `.md` 目录与 `--target-root`，`--output` 为独立尚不存在路径
+- **THEN** 命令 MUST 以退出码 0 整包原子发布 `<bundle_dir>/`（含 `DISCLOSURE_INDEX.md`、严格合格条目的 `advisories/<16位十六进制finding_id>.md`、`ablation_summary.md`、`upstream_leads/` 脱敏副本与排除自身的 SHA-256 `manifest.json`），零网络请求且不产生半成品目录
+
+#### Scenario: 拒绝草案报告、重复 ID、越界/链接路径或凭据残留
+- **WHEN** 输入报告为 `*-draft`、含重复 `finding_id`/孤立 verdict、超大小/非普通文件，或 `--output` 已存在/含祖先符号链接/落入输入或 `--target-root` 内，或 `--upstream-leads` 含符号链接/非 `.md` 文件，或待写出文本经脱敏后仍命中 `contains_unredacted_credential()`
+- **THEN** 非法输入或非法路径 MUST 以退出码 2 拒绝且零写入；脱敏复检失败或发布异常 MUST 清理暂存目录并以退出码 5 退出，绝不落盘未脱敏凭据
