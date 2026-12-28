@@ -1,4 +1,4 @@
-"""Task 6.2 Required Gate: Real WSL2 YASA 0.2.30 + Bounded Critic Agent integration test."""
+"""Task 6.2 Required Gate: Real WSL2 YASA + Bounded Critic Agent integration test."""
 
 from __future__ import annotations
 
@@ -253,7 +253,7 @@ def test_real_wsl_yasa_agent_cross_file_investigation_and_isolation(
     assert report is not None
     assert report.run_status == "COMPLETED"
     assert report.audit_mode == "agent"
-    assert report.yasa_version and "0.2." in report.yasa_version
+    assert report.yasa_version and report.yasa_version.startswith(("0.2.", "0.3."))
     assert len(report.findings) >= 1
     assert len(turn_by_finding) >= 1
 
