@@ -105,6 +105,51 @@
           "attribute": "CWE-918:SSRF"
         },
         {
+          "fsig": "httpx2.get",
+          "args": [0],
+          "attribute": "CWE-918:SSRF"
+        },
+        {
+          "fsig": "httpx2.post",
+          "args": [0],
+          "attribute": "CWE-918:SSRF"
+        },
+        {
+          "fsig": "httpx2.request",
+          "args": [1],
+          "attribute": "CWE-918:SSRF"
+        },
+        {
+          "fsig": "httpx2.Client.get",
+          "args": [0],
+          "attribute": "CWE-918:SSRF"
+        },
+        {
+          "fsig": "httpx2.Client.post",
+          "args": [0],
+          "attribute": "CWE-918:SSRF"
+        },
+        {
+          "fsig": "httpx2.Client.request",
+          "args": [1],
+          "attribute": "CWE-918:SSRF"
+        },
+        {
+          "fsig": "httpx2.AsyncClient.get",
+          "args": [0],
+          "attribute": "CWE-918:SSRF"
+        },
+        {
+          "fsig": "httpx2.AsyncClient.post",
+          "args": [0],
+          "attribute": "CWE-918:SSRF"
+        },
+        {
+          "fsig": "httpx2.AsyncClient.request",
+          "args": [1],
+          "attribute": "CWE-918:SSRF"
+        },
+        {
           "fsig": "urllib3.PoolManager.request",
           "args": [1],
           "attribute": "CWE-918:SSRF"

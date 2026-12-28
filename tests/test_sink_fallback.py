@@ -331,3 +331,40 @@ def test_fallback_respects_cumulative_scan_byte_budget_and_timeout(
         )
     assert res_to.scan_limit_hit is True
     assert res_to.findings == []
+
+
+def test_python_httpx2_ssrf_sinks_match_module_and_client_instances(tmp_path: Path) -> None:
+    repo = tmp_path / "py_httpx2"
+    (repo / "app").mkdir(parents=True)
+    (repo / "app" / "oidc.py").write_text(
+        "\n".join(
+            [
+                "import httpx2",
+                "",
+                "async def fetch_metadata(url: str, client, headers):",
+                "    a = httpx2.get(url)",
+                "    b = httpx2.request('GET', url)",
+                "    c = await client.post(url)",
+                "    d = httpx2.get('https://example.com/static')",
+                "    e = headers.get(url)",
+                "    return a, b, c, d, e",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    rules = load_rule_bundle(
+        [default_rule_path_for_language("python")], base_dir=REPO_ROOT
+    ).merged_rules
+    with create_staging_view(repo, allowed_extensions=PYTHON_PROFILE.source_extensions) as staging:
+        sandbox = StagingFileSandbox(staging.staging_dir, staging.model_accessible_files)
+        res = scan_deterministic_sink_fallback(sandbox, rules, max_candidates=10)
+
+    hits = {(f.sink_line, f.sink_rule, f.cwe_tag) for f in res.findings}
+    assert (4, "httpx2.get", "CWE-918:SSRF") in hits
+    assert (5, "httpx2.request", "CWE-918:SSRF") in hits
+    assert any(
+        ln == 6 and rule.endswith(".post") and cwe == "CWE-918:SSRF" for ln, rule, cwe in hits
+    )
+    assert all(ln not in {7, 8} for ln, _, _ in hits)
