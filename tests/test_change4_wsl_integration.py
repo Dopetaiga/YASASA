@@ -14,10 +14,10 @@ import httpx
 import pytest
 import yaml
 
-from yasa_agent.cli import execute_audit
-from yasa_agent.config import Settings
-from yasa_agent.models import AuditReport
-from yasa_agent.runner.staging import compute_directory_fingerprint
+from yasasa.cli import execute_audit
+from yasasa.config import Settings
+from yasasa.models import AuditReport
+from yasasa.runner.staging import compute_directory_fingerprint
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 _DEFAULT_SETTINGS = Settings()
@@ -275,7 +275,7 @@ def test_real_linux_pdeathsig_reaps_grandchild_on_parent_sigkill(tmp_path: Path)
     parent_script = tmp_path / "wsl_parent_driver.py"
     parent_script.write_text(
         "import pathlib, sys\n"
-        "from yasa_agent.runner.executor import run_isolated_subprocess\n"
+        "from yasasa.runner.executor import run_isolated_subprocess\n"
         f"pid_file = pathlib.Path({str(pid_file)!r})\n"
         "child_code = (\n"
         "    'import os, pathlib, time; '\n"

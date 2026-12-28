@@ -11,12 +11,12 @@ import httpx
 import pytest
 import yaml
 
-from yasa_agent.cli import execute_audit
-from yasa_agent.config import Settings
-from yasa_agent.eval.config import load_experiment_config
-from yasa_agent.eval.dataset import load_benchmark_manifest
-from yasa_agent.rsi.engine import run_controlled_evolution
-from yasa_agent.runner.staging import compute_directory_fingerprint
+from yasasa.cli import execute_audit
+from yasasa.config import Settings
+from yasasa.eval.config import load_experiment_config
+from yasasa.eval.dataset import load_benchmark_manifest
+from yasasa.rsi.engine import run_controlled_evolution
+from yasasa.runner.staging import compute_directory_fingerprint
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 _DEFAULT_SETTINGS = Settings()

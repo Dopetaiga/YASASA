@@ -8,9 +8,9 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
-from yasa_agent import __version__
-from yasa_agent.config import Endpoint, Settings, load_config, load_doctor_config
-from yasa_agent.models import (
+from yasasa import __version__
+from yasasa.config import Endpoint, Settings, load_config, load_doctor_config
+from yasasa.models import (
     AuditReport,
     AuditReportV1,
     AuditReportV11,
@@ -37,7 +37,7 @@ from yasa_agent.models import (
 @pytest.fixture(autouse=True)
 def isolate_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     for key in os.environ:
-        if key.upper().startswith("YASA_AGENT_"):
+        if key.upper().startswith("YASASA_"):
             monkeypatch.delenv(key)
 
 
@@ -194,14 +194,14 @@ def test_endpoint_reasoning_effort_and_doctor_mixed_yaml(tmp_path: Path) -> None
 
 
 def test_strict_settings_sources(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("YASA_AGENT_MAX_READONLY_CALLS_PER_TURN", "16")
-    monkeypatch.setenv("YASA_AGENT_ENABLE_FAST_LOCATOR", "1")
-    monkeypatch.setenv("YASA_AGENT_LOCATOR_MAX_STEPS", "6")
+    monkeypatch.setenv("YASASA_MAX_READONLY_CALLS_PER_TURN", "16")
+    monkeypatch.setenv("YASASA_ENABLE_FAST_LOCATOR", "1")
+    monkeypatch.setenv("YASASA_LOCATOR_MAX_STEPS", "6")
     config = load_config(cli={"enable_fast_locator": None, "locator_max_steps": 1})
     assert config.max_readonly_calls_per_turn == 16
     assert config.enable_fast_locator is True
     assert config.locator_max_steps == 1
-    monkeypatch.setenv("YASA_AGENT_ENABLE_FAST_LOCATOR", "yes")
+    monkeypatch.setenv("YASASA_ENABLE_FAST_LOCATOR", "yes")
     with pytest.raises(ValueError, match="ENABLE_FAST_LOCATOR"):
         load_config()
     assert load_config(cli={"enable_fast_locator": False}).enable_fast_locator is False
@@ -409,8 +409,8 @@ def test_priority_per_field(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
         "strong:\n  - {model: example, base_url: 'http://localhost:3425/v1'}\n",
         encoding="utf-8",
     )
-    monkeypatch.setenv("YASA_AGENT_MAX_LLM_CALLS", "10")
-    monkeypatch.setenv("YASA_AGENT_MAX_TOTAL_TOKENS", "3000")
+    monkeypatch.setenv("YASASA_MAX_LLM_CALLS", "10")
+    monkeypatch.setenv("YASASA_MAX_TOTAL_TOKENS", "3000")
     settings = load_config(path, cli={"max_llm_calls": 0, "max_total_tokens": None})
     assert settings.max_llm_calls == 0
     assert settings.max_total_tokens == 3000
@@ -476,10 +476,10 @@ def test_endpoint_overrides_replace_complete_lists(
         "fast: [{base_url: 'https://example.org/v1', model: yaml, api_key: dummy}]\n",
         encoding="utf-8",
     )
-    monkeypatch.setenv("YASA_AGENT_YAML_PATH", str(path))
+    monkeypatch.setenv("YASASA_YAML_PATH", str(path))
     assert load_config().fast[0].model == "yaml"
     monkeypatch.setenv(
-        "YASA_AGENT_FAST", '[{"base_url":"https://example.org/v1","model":"env","api_key":"demo"}]'
+        "YASASA_FAST", '[{"base_url":"https://example.org/v1","model":"env","api_key":"demo"}]'
     )
     assert load_config().fast[0].model == "env"
     local = {"base_url": "http://localhost:3425/v1", "model": "local"}
@@ -497,7 +497,7 @@ def test_invalid_yaml_or_settings(tmp_path: Path, content: str) -> None:
 
 
 def test_language_profiles_detection_and_default_exclusions(tmp_path: Path) -> None:
-    from yasa_agent.languages import (
+    from yasasa.languages import (
         detect_target_language,
         normalize_language_choice,
         resolve_language_profile,
@@ -542,6 +542,6 @@ def test_critic_max_steps_default_8_and_precedence(
     assert s_yaml.critic_max_steps == 6
     assert s_yaml.config_fingerprint() != Settings().config_fingerprint()
 
-    monkeypatch.setenv("YASA_AGENT_CRITIC_MAX_STEPS", "7")
+    monkeypatch.setenv("YASASA_CRITIC_MAX_STEPS", "7")
     assert load_config(cfg).critic_max_steps == 7
     assert load_config(cfg, cli={"critic_max_steps": 10}).critic_max_steps == 10

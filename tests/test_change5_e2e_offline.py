@@ -10,16 +10,16 @@ from pathlib import Path
 import httpx
 import yaml
 
-from yasa_agent.cli import execute_audit, execute_doctor
-from yasa_agent.eval.config import load_experiment_config
-from yasa_agent.eval.dataset import load_benchmark_manifest
-from yasa_agent.eval.models import (
+from yasasa.cli import execute_audit, execute_doctor
+from yasasa.eval.config import load_experiment_config
+from yasasa.eval.dataset import load_benchmark_manifest
+from yasasa.eval.models import (
     export_eval_report_v1_json_schema,
     export_evolution_report_json_schema,
 )
-from yasa_agent.models import export_audit_report_v11_json_schema
-from yasa_agent.rsi.engine import run_controlled_evolution
-from yasa_agent.runner.staging import compute_directory_fingerprint
+from yasasa.models import export_audit_report_v11_json_schema
+from yasasa.rsi.engine import run_controlled_evolution
+from yasasa.runner.staging import compute_directory_fingerprint
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -39,7 +39,7 @@ def test_frozen_schemas_byte_level_structure_unchanged_and_mixed_doctor_config(
         (schemas_dir / "evolution_report_v1.0.schema.json").read_text(encoding="utf-8")
     )
 
-    # 2. Mixed YAML + YASA_AGENT_PROPOSER_MODE=agent loads cleanly via doctor/experiment loader
+    # 2. Mixed YAML + YASASA_PROPOSER_MODE=agent loads cleanly via doctor/experiment loader
     mixed = tmp_path / "mixed.yaml"
     mixed.write_text(
         yaml.safe_dump(
@@ -58,9 +58,9 @@ def test_frozen_schemas_byte_level_structure_unchanged_and_mixed_doctor_config(
     exp = load_experiment_config(
         mixed,
         environ={
-            "YASA_AGENT_PROPOSER_MODE": "deterministic",
-            "YASA_AGENT_EVOLVE_AGENT_MAX_STEPS": "7",
-            "YASA_AGENT_MAX_FALLBACK_CANDIDATES": "8",
+            "YASASA_PROPOSER_MODE": "deterministic",
+            "YASASA_EVOLVE_AGENT_MAX_STEPS": "7",
+            "YASASA_MAX_FALLBACK_CANDIDATES": "8",
         },
     )
     assert exp.proposer_mode == "deterministic"

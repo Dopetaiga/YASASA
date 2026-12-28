@@ -254,7 +254,7 @@ class YasaPythonRunner:
             if not path.is_file():
                 errors.append(
                     f"Missing {label} binary at {path}. "
-                    f"Install Linux YASA tools or set YASA_AGENT_{label.upper()}_PATH."
+                    f"Install Linux YASA tools or set YASASA_{label.upper()}_PATH."
                 )
             elif not os.access(path, os.X_OK):
                 errors.append(f"{label} binary at {path} is not executable. Run: chmod +x {path}")

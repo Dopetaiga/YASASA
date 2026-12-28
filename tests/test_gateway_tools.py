@@ -8,9 +8,9 @@ import httpx
 import pytest
 from pydantic import BaseModel
 
-from yasa_agent.config import Endpoint, Settings
-from yasa_agent.gateway import ModelGatewayError, Redactor, TieredModelGateway
-from yasa_agent.tools import get_openai_tool_schemas
+from yasasa.config import Endpoint, Settings
+from yasasa.gateway import ModelGatewayError, Redactor, TieredModelGateway
+from yasasa.tools import get_openai_tool_schemas
 
 
 class _Mini(BaseModel):

@@ -10,7 +10,7 @@ import httpx
 import pytest
 from pydantic import BaseModel, ConfigDict
 
-from yasa_agent.agent import (
+from yasasa.agent import (
     AGENT_LOOP_VERSION,
     AgentLoopConfig,
     AgentToolObservation,
@@ -18,9 +18,9 @@ from yasa_agent.agent import (
     BoundedAgentLoop,
     VerifierResult,
 )
-from yasa_agent.config import Endpoint, Settings
-from yasa_agent.gateway import TieredModelGateway
-from yasa_agent.security import RedactionError
+from yasasa.config import Endpoint, Settings
+from yasasa.gateway import TieredModelGateway
+from yasasa.security import RedactionError
 
 
 class _SampleSubmission(BaseModel):

@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from yasa_agent.eval.dataset import load_benchmark_manifest
-from yasa_agent.rsi.agent_patcher import verify_manifest_train_holdout_isolation
-from yasa_agent.security import contains_unredacted_credential
+from yasasa.eval.dataset import load_benchmark_manifest
+from yasasa.rsi.agent_patcher import verify_manifest_train_holdout_isolation
+from yasasa.security import contains_unredacted_credential
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BENCH_ROOT = REPO_ROOT / "benchmarks" / "real_cve_pairs_v1"

@@ -9,13 +9,13 @@ from pathlib import Path
 import httpx
 import yaml
 
-from yasa_agent.config import Endpoint, Settings
-from yasa_agent.eval.dataset import load_benchmark_manifest
-from yasa_agent.eval.models import FailureAttribution
-from yasa_agent.gateway import TieredModelGateway
-from yasa_agent.languages import JAVASCRIPT_PROFILE, PYTHON_PROFILE
-from yasa_agent.rsi.agent_patcher import BoundedEvolutionAgent
-from yasa_agent.rsi.patcher import snapshot_mutable_artifacts
+from yasasa.config import Endpoint, Settings
+from yasasa.eval.dataset import load_benchmark_manifest
+from yasasa.eval.models import FailureAttribution
+from yasasa.gateway import TieredModelGateway
+from yasasa.languages import JAVASCRIPT_PROFILE, PYTHON_PROFILE
+from yasasa.rsi.agent_patcher import BoundedEvolutionAgent
+from yasasa.rsi.patcher import snapshot_mutable_artifacts
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -231,7 +231,7 @@ def test_evolution_agent_rejects_src_escape_and_credential_patch_without_fallbac
                                         "arguments": json.dumps(
                                             {
                                                 "patch_kind": "rule_json",
-                                                "target_rel_path": "src/yasa_agent/cli.py",
+                                                "target_rel_path": "src/yasasa/cli.py",
                                                 "operation": "add_sink",
                                                 "fsig": "runTask",
                                                 "args": [1],

@@ -1,4 +1,4 @@
-"""CLI tests for yasa-agent feedback entry, validation, interactive/script parity (Task 3.2/3.3)."""
+"""CLI tests for yasasa feedback entry, validation, interactive/script parity (Task 3.2/3.3)."""
 
 from __future__ import annotations
 
@@ -12,11 +12,11 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from yasa_agent.cli import app, execute_audit, execute_feedback
-from yasa_agent.eval import EvalReport
-from yasa_agent.eval.models import BaselineResult, SplitMetrics
-from yasa_agent.eval.reporting import write_eval_reports
-from yasa_agent.models import (
+from yasasa.cli import app, execute_audit, execute_feedback
+from yasasa.eval import EvalReport
+from yasasa.eval.models import BaselineResult, SplitMetrics
+from yasasa.eval.reporting import write_eval_reports
+from yasasa.models import (
     AuditReport,
     AuditVerdict,
     ChecklistItem,
@@ -26,13 +26,13 @@ from yasa_agent.models import (
     ScanDiagnostics,
     compute_finding_id,
 )
-from yasa_agent.outcomes import (
+from yasasa.outcomes import (
     FEEDBACK_MAX_BYTES,
     REPORT_MAX_BYTES,
     parse_feedback_json,
     summarize_outcomes,
 )
-from yasa_agent.report import render_html, render_markdown, write_reports
+from yasasa.report import render_html, render_markdown, write_reports
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CLI = CliRunner()

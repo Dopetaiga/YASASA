@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
-from yasa_agent.eval import (
+from yasasa.eval import (
     EvalReport,
     EvalReportV12,
     EvolutionRunReport,
@@ -17,7 +17,7 @@ from yasa_agent.eval import (
     parse_eval_report_json,
     parse_evolution_report_json,
 )
-from yasa_agent.eval.reporting import (
+from yasasa.eval.reporting import (
     render_eval_html,
     render_eval_markdown,
     render_evolution_html,
@@ -25,9 +25,9 @@ from yasa_agent.eval.reporting import (
     sanitize_eval_report,
     sanitize_evolution_report,
 )
-from yasa_agent.eval.scorer import ContractVersionError, validate_frozen_audit_report
-from yasa_agent.models import AuditReport, AuditReportV13, parse_audit_report_json
-from yasa_agent.report import (
+from yasasa.eval.scorer import ContractVersionError, validate_frozen_audit_report
+from yasasa.models import AuditReport, AuditReportV13, parse_audit_report_json
+from yasasa.report import (
     DisclosureConfigError,
     package_disclosure_bundle,
     render_html,

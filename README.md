@@ -1,4 +1,4 @@
-# YASA-Agent
+# yasasa
 
 面向授权开源 **Python 与 JS/TS** 仓库的防御性静态代码安全审计工具，基于蚂蚁开源静态分析引擎 `YASA-Engine` 与手写确定性状态机（Immutable Core + Versioned Mutable Artifacts）。
 
@@ -13,14 +13,14 @@
 
 ```bash
 # 方式一，在终端回答问题
-uv run yasa-agent feedback 0123456789abcdef --root reports
+uv run yasasa feedback 0123456789abcdef --root reports
 
 # 方式二，使用脚本首次提交。已有反馈时退出 2，保留原文件
-uv run yasa-agent feedback 0123456789abcdef --root reports \
+uv run yasasa feedback 0123456789abcdef --root reports \
   --helpful yes --decision no_action --reason duplicate --review-seconds 75
 
 # 已提交后，用脚本补录。未改字段保留，离开 no_action 时自动清空 reason
-uv run yasa-agent feedback 0123456789abcdef --root reports \
+uv run yasasa feedback 0123456789abcdef --root reports \
   --update --decision acted --external-feedback yes
 ```
 
@@ -40,10 +40,10 @@ uv run yasa-agent feedback 0123456789abcdef --root reports \
 
 只删除 `feedback.json` 可撤回评价，原报告保留。删除整个运行目录会同时删除报告与评价，下一次统计将不再计入该次运行。仓库已忽略 `feedback.json`，自动导出包也不包含它。手工分享整个运行目录时，请先排除该文件。
 
-### 本地只读统计汇总（`yasa-agent stats`）
+### 本地只读统计汇总（`yasasa stats`）
 
 ```bash
-uv run yasa-agent stats reports
+uv run yasasa stats reports
 ```
 
 统计只读根目录下名称为 16 位小写十六进制的直接子目录，不写索引，不跟随符号链接或读取特殊文件。每次运行只读取一份启用版本的顶层报告（上限 16 MiB）和可选的 `feedback.json`（上限 16 KiB）。调用数、Token 用量按 `usage_status` 分组，不折算为费用。
@@ -63,7 +63,7 @@ uv run yasa-agent stats reports
 
 ```bash
 uv sync --locked
-uv run yasa-agent --help
+uv run yasasa --help
 ```
 
 ### 2. 准备预编译 Linux 版 YASA 工具链
@@ -73,11 +73,11 @@ uv run yasa-agent --help
 - `~/.yasa-agent/tools/linux-x86-64/yasa/yasa`
 - `~/.yasa-agent/tools/linux-x86-64/yasa/deps/uast4py`
 
-也可通过 YAML 或环境变量 `YASA_AGENT_YASA_PATH` / `YASA_AGENT_UAST4PY_PATH` 覆盖。
+也可通过 YAML 或环境变量 `YASASA_YASA_PATH` / `YASASA_UAST4PY_PATH` 覆盖。
 
 ### 3. 配置模型网关（标准 OpenAI-Compatible HTTP API）
 
-配置逐项合并优先级为：**`CLI 参数 > 环境变量 (YASA_AGENT_*) > YAML 配置文件 > 默认值`**。
+配置逐项合并优先级为：**`CLI 参数 > 环境变量 (YASASA_*) > YAML 配置文件 > 默认值`**。
 
 支持任意标准 OpenAI-Compatible 端点，也支持免鉴权的本地兼容网关（例如 Magpie）：
 
@@ -104,29 +104,29 @@ strong:
 
 ```bash
 # 默认离线自检：检查平台、yasa/uast4py（独立临时 cwd，不产生 logs/ 污染）、规则与模板
-uv run yasa-agent doctor --config config.yaml
+uv run yasasa doctor --config config.yaml
 
 # JS/TS 项目离线自检（无需 uast4py，自动校验 artifacts/rules/js_ts_mvp_cwe.json）
-uv run yasa-agent doctor --config config.yaml --language typescript
+uv run yasasa doctor --config config.yaml --language typescript
 
 # 显式发起模型 API 连通性探测
-uv run yasa-agent doctor --config config.yaml --check-api
+uv run yasasa doctor --config config.yaml --check-api
 ```
 
 ### 5. 执行单仓静态审计
 
 ```bash
 # 完整审计（默认 --language auto 自动识别 Python 或 JS/TS；输出目录与缓存路径须在目标仓外）
-uv run yasa-agent audit /path/to/repo --config config.yaml --output /tmp/yasa-report
+uv run yasasa audit /path/to/repo --config config.yaml --output /tmp/yasa-report
 
 # 大型仓库或 Monorepo 按子目录/子包分片隔离扫描（单分片超时记 PARTIAL 并自动启用 Channel B 0-Token Sink 兜底）
-uv run yasa-agent audit /path/to/ts-monorepo --language typescript --shard-by-subdir --sink-fallback timeout_only --config config.yaml --output /tmp/yasa-ts-report --emit-advisories
+uv run yasasa audit /path/to/ts-monorepo --language typescript --shard-by-subdir --sink-fallback timeout_only --config config.yaml --output /tmp/yasa-ts-report --emit-advisories
 
 # 纯库项目启用 auto 双通道（YASA 0 告警时自动用 0-Token Sink 扫描器补盲并反向取证）
-uv run yasa-agent audit /path/to/python-lib --language python --sink-fallback auto --max-fallback-candidates 10 --config config.yaml --output /tmp/yasa-lib-report
+uv run yasasa audit /path/to/python-lib --language python --sink-fallback auto --max-fallback-candidates 10 --config config.yaml --output /tmp/yasa-lib-report
 
 # 仅跑本地静态扫描与离线诊断（不调用外部模型）
-uv run yasa-agent audit /path/to/python-repo --offline --output /tmp/yasa-report-offline
+uv run yasasa audit /path/to/python-repo --offline --output /tmp/yasa-report-offline
 ```
 
 输出目录将按 `<output>/<run_id>/` 新建独立运行子目录（连续运行不会覆盖前次结果，并在终端返回实际路径），包含三份离线可读报告：
@@ -141,10 +141,10 @@ uv run yasa-agent audit /path/to/python-repo --offline --output /tmp/yasa-report
 
 ```python
 from pathlib import Path
-from yasa_agent.models import parse_audit_report_json
-from yasa_agent.report import render_html, render_markdown
-from yasa_agent.eval import parse_eval_report_json, parse_evolution_report_json
-from yasa_agent.eval.reporting import (
+from yasasa.models import parse_audit_report_json
+from yasasa.report import render_html, render_markdown
+from yasasa.eval import parse_eval_report_json, parse_evolution_report_json
+from yasasa.eval.reporting import (
     render_eval_html,
     render_eval_markdown,
     render_evolution_html,
@@ -197,17 +197,17 @@ markdown, html = render_report(Path("reports/0123456789abcdef/eval_report.json")
 
 ## 离线 CVE-Pair 基准评测与受控进化（Change 2）
 
-在不改动不可变内核（`src/yasa_agent/`）的前提下，支持基于 70% Train / 30% Holdout 锁定切分的离线基准评测与受控资产进化（仅作用于 `artifacts/rules/*.json` 与 `artifacts/playbooks/*.md`，且候选评测全程在独立临时副本中完成，原始 `artifacts/` 仅在门禁 `ACCEPTED` 且非 `--dry-run` 时通过单写者原子替换提交）：
+在不改动不可变内核（`src/yasasa/`）的前提下，支持基于 70% Train / 30% Holdout 锁定切分的离线基准评测与受控资产进化（仅作用于 `artifacts/rules/*.json` 与 `artifacts/playbooks/*.md`，且候选评测全程在独立临时副本中完成，原始 `artifacts/` 仅在门禁 `ACCEPTED` 且非 `--dry-run` 时通过单写者原子替换提交）：
 
 ```bash
 # 1. 多基线离线评测（产物写入 eval_runs/<run_id>/eval_report.{json,md,html}）
-uv run yasa-agent eval \
+uv run yasasa eval \
   --dataset benchmarks/offline_mvp_pairs/manifest.yaml \
   --config config.yaml \
   --output eval_runs
 
 # 2. 受控进化演练（--dry-run 对原始 artifacts/ 全程零写入）
-uv run yasa-agent evolve \
+uv run yasasa evolve \
   --dataset benchmarks/offline_mvp_pairs/manifest.yaml \
   --config config.yaml \
   --max-rounds 2 \
@@ -222,11 +222,11 @@ uv run yasa-agent evolve \
 
 ## 有界只读取证 Agent 与社区披露草稿（Change 3）
 
-`yasa-agent audit` 默认启用 `audit_mode=agent`（`--audit-mode agent | single_shot`），在 YASA + AST 初始切片基础上提供受步数硬上限（`--critic-max-steps 8`）和只读 staging 白名单（默认仅受控 `.py`、隔离 `.env`/私钥/隐藏文件/符号链接来源）约束的纯 Python 只读取证工具：
+`yasasa audit` 默认启用 `audit_mode=agent`（`--audit-mode agent | single_shot`），在 YASA + AST 初始切片基础上提供受步数硬上限（`--critic-max-steps 8`）和只读 staging 白名单（默认仅受控 `.py`、隔离 `.env`/私钥/隐藏文件/符号链接来源）约束的纯 Python 只读取证工具：
 
 ```bash
 # 有界取证模式 + 显式导出社区防御性安全披露草稿（默认关闭）
-uv run yasa-agent audit /path/to/python-repo \
+uv run yasasa audit /path/to/python-repo \
   --config config.yaml \
   --audit-mode agent \
   --critic-max-steps 8 \
@@ -234,7 +234,7 @@ uv run yasa-agent audit /path/to/python-repo \
   --output /tmp/yasa-report
 
 # 对照实验：切换为单次静态切片模式
-uv run yasa-agent audit /path/to/python-repo \
+uv run yasasa audit /path/to/python-repo \
   --config config.yaml \
   --audit-mode single_shot \
   --output /tmp/yasa-report-single-shot

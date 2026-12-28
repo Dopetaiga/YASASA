@@ -161,20 +161,20 @@ def _audit_payload(*, version: str = "1.2", elapsed_ms: int | None = None) -> di
 
 def test_audit_report_isolated_reading_and_rendering(tmp_path: Path) -> None:
     blocked = (
-        "yasa_agent.cli",
-        "yasa_agent.config",
-        "yasa_agent.runner",
-        "yasa_agent.pipeline",
-        "yasa_agent.gateway",
-        "yasa_agent.tools",
-        "yasa_agent.agent",
-        "yasa_agent.slicer",
-        "yasa_agent.jsts_lexer",
-        "yasa_agent.artifacts",
-        "yasa_agent.languages",
-        "yasa_agent.eval",
-        "yasa_agent.rsi",
-        "yasa_agent.report._disclosure",
+        "yasasa.cli",
+        "yasasa.config",
+        "yasasa.runner",
+        "yasasa.pipeline",
+        "yasasa.gateway",
+        "yasasa.tools",
+        "yasasa.agent",
+        "yasasa.slicer",
+        "yasasa.jsts_lexer",
+        "yasasa.artifacts",
+        "yasasa.languages",
+        "yasasa.eval",
+        "yasasa.rsi",
+        "yasasa.report._disclosure",
         "httpx",
         "typer",
         "yaml",
@@ -218,9 +218,9 @@ def test_audit_report_isolated_reading_and_rendering(tmp_path: Path) -> None:
 
     script = f"""
 import json
-from yasa_agent.models import parse_audit_report_json
-from yasa_agent.report import render_html, render_markdown, sanitize_report
-from yasa_agent.security import RedactionError, Redactor
+from yasasa.models import parse_audit_report_json
+from yasasa.report import render_html, render_markdown, sanitize_report
+from yasasa.security import RedactionError, Redactor
 
 sample = json.loads({json.dumps(sample)!r})
 parsed = parse_audit_report_json(json.dumps(sample))
@@ -453,23 +453,23 @@ def _evolution_payload(*, version: str = "1.0", elapsed_ms: int | None = None) -
 
 
 _EVAL_BLOCKED = (
-    "yasa_agent.cli",
-    "yasa_agent.config",
-    "yasa_agent.runner",
-    "yasa_agent.pipeline",
-    "yasa_agent.gateway",
-    "yasa_agent.tools",
-    "yasa_agent.agent",
-    "yasa_agent.slicer",
-    "yasa_agent.jsts_lexer",
-    "yasa_agent.artifacts",
-    "yasa_agent.languages",
-    "yasa_agent.eval.config",
-    "yasa_agent.eval.dataset",
-    "yasa_agent.eval.baselines",
-    "yasa_agent.eval.scorer",
-    "yasa_agent.rsi",
-    "yasa_agent.report._disclosure",
+    "yasasa.cli",
+    "yasasa.config",
+    "yasasa.runner",
+    "yasasa.pipeline",
+    "yasasa.gateway",
+    "yasasa.tools",
+    "yasasa.agent",
+    "yasasa.slicer",
+    "yasasa.jsts_lexer",
+    "yasasa.artifacts",
+    "yasasa.languages",
+    "yasasa.eval.config",
+    "yasasa.eval.dataset",
+    "yasasa.eval.baselines",
+    "yasasa.eval.scorer",
+    "yasasa.rsi",
+    "yasasa.report._disclosure",
     "httpx",
     "typer",
     "yaml",
@@ -482,9 +482,9 @@ def test_eval_report_isolated_reading_and_rendering(tmp_path: Path) -> None:
     sample = _eval_payload(version="1.1")
     script = f"""
 import json
-from yasa_agent.eval import parse_eval_report_json
-from yasa_agent.eval.reporting import render_eval_html, render_eval_markdown, sanitize_eval_report
-from yasa_agent.security import RedactionError, Redactor
+from yasasa.eval import parse_eval_report_json
+from yasasa.eval.reporting import render_eval_html, render_eval_markdown, sanitize_eval_report
+from yasasa.security import RedactionError, Redactor
 
 raw = json.loads({json.dumps(sample)!r})
 parsed = parse_eval_report_json(json.dumps(raw))
@@ -526,13 +526,13 @@ def test_evolution_report_isolated_reading_and_rendering(tmp_path: Path) -> None
     sample = _evolution_payload(version="1.0")
     script = f"""
 import json
-from yasa_agent.eval import EvolutionRunReport
-from yasa_agent.eval.reporting import (
+from yasasa.eval import EvolutionRunReport
+from yasasa.eval.reporting import (
     render_evolution_html,
     render_evolution_markdown,
     sanitize_evolution_report,
 )
-from yasa_agent.security import RedactionError, Redactor
+from yasasa.security import RedactionError, Redactor
 
 raw = json.loads({json.dumps(sample)!r})
 parsed = EvolutionRunReport.model_validate_json(json.dumps(raw))
@@ -567,8 +567,8 @@ def test_target_versions_isolated_reading_and_rendering(tmp_path: Path) -> None:
     audit_13 = _audit_payload(version="1.3", elapsed_ms=1200)
     audit_script = f"""
 import json
-from yasa_agent.models import AuditReportV13, parse_audit_report_json
-from yasa_agent.report import render_html, render_markdown, sanitize_report
+from yasasa.models import AuditReportV13, parse_audit_report_json
+from yasasa.report import render_html, render_markdown, sanitize_report
 
 parsed = parse_audit_report_json(json.dumps(json.loads({json.dumps(audit_13)!r})))
 assert type(parsed) is AuditReportV13
@@ -583,15 +583,15 @@ for text in (md, html):
 """
     _run_isolated(
         tmp_path,
-        (*_EVAL_BLOCKED, "yasa_agent.eval"),
+        (*_EVAL_BLOCKED, "yasasa.eval"),
         audit_script,
     )
 
     eval_12 = _eval_payload(version="1.2", elapsed_ms=1200)
     eval_script = f"""
 import json
-from yasa_agent.eval import EvalReportV12, parse_eval_report_json
-from yasa_agent.eval.reporting import render_eval_html, render_eval_markdown, sanitize_eval_report
+from yasasa.eval import EvalReportV12, parse_eval_report_json
+from yasasa.eval.reporting import render_eval_html, render_eval_markdown, sanitize_eval_report
 
 parsed = parse_eval_report_json(json.dumps(json.loads({json.dumps(eval_12)!r})))
 assert type(parsed) is EvalReportV12
@@ -607,8 +607,8 @@ for text in (render_eval_markdown(cleaned), render_eval_html(cleaned)):
     evo_11 = _evolution_payload(version="1.1", elapsed_ms=1200)
     evo_script = f"""
 import json
-from yasa_agent.eval import EvolutionRunReportV11, parse_evolution_report_json
-from yasa_agent.eval.reporting import (
+from yasasa.eval import EvolutionRunReportV11, parse_evolution_report_json
+from yasasa.eval.reporting import (
     render_evolution_html,
     render_evolution_markdown,
     sanitize_evolution_report,
@@ -629,8 +629,8 @@ for text in (render_evolution_markdown(cleaned), render_evolution_html(cleaned))
 def test_eval_public_lazy_config_exports_preserved_and_write_checks_preserved(
     tmp_path: Path,
 ) -> None:
-    from yasa_agent.eval import ExperimentSettings, load_experiment_config
-    from yasa_agent.report import ReportWriteError, write_reports
+    from yasasa.eval import ExperimentSettings, load_experiment_config
+    from yasasa.report import ReportWriteError, write_reports
 
     assert ExperimentSettings.__name__ == "ExperimentSettings"
     assert callable(load_experiment_config)
@@ -638,7 +638,7 @@ def test_eval_public_lazy_config_exports_preserved_and_write_checks_preserved(
     target = tmp_path / "repo"
     target.mkdir()
     sample = _audit_payload(version="1.2")
-    from yasa_agent.models import parse_audit_report_json
+    from yasasa.models import parse_audit_report_json
 
     rep = parse_audit_report_json(sample)
     with pytest.raises(ReportWriteError, match="非法输出目录"):

@@ -9,10 +9,10 @@ from typing import Any
 
 import pytest
 
-from yasa_agent.eval import EvalReport, EvolutionRunReport
-from yasa_agent.eval.models import BaselineResult, BaselineResultV1, SplitMetrics
-from yasa_agent.eval.reporting import write_eval_reports, write_evolution_reports
-from yasa_agent.models import (
+from yasasa.eval import EvalReport, EvolutionRunReport
+from yasasa.eval.models import BaselineResult, BaselineResultV1, SplitMetrics
+from yasasa.eval.reporting import write_eval_reports, write_evolution_reports
+from yasasa.models import (
     AuditReport,
     AuditVerdict,
     ChecklistItem,
@@ -22,7 +22,7 @@ from yasa_agent.models import (
     ScanDiagnostics,
     compute_finding_id,
 )
-from yasa_agent.outcomes import (
+from yasasa.outcomes import (
     FEEDBACK_MAX_BYTES,
     REPORT_MAX_BYTES,
     FeedbackRecord,
@@ -33,7 +33,7 @@ from yasa_agent.outcomes import (
     save_feedback,
     summarize_outcomes,
 )
-from yasa_agent.report import package_disclosure_bundle, write_reports
+from yasasa.report import package_disclosure_bundle, write_reports
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -560,7 +560,7 @@ def test_stats_summary_denominators_three_report_types_median_and_zero_cases(
 def test_stats_limits_boundary_sizes_and_traversal_cap(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import yasa_agent.outcomes as outcomes_mod
+    import yasasa.outcomes as outcomes_mod
 
     # 1. Feedback exactly 16 KiB vs 16 KiB + 1 byte
     root = tmp_path / "fb_limits"

@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from yasa_agent.models import EvidenceCitation
-from yasa_agent.pipeline import EvidenceVerifier
+from yasasa.models import EvidenceCitation
+from yasasa.pipeline import EvidenceVerifier
 
 
 def _seed_file(tmp_path: Path) -> None:

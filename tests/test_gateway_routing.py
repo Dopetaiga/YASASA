@@ -6,8 +6,8 @@ import httpx
 import pytest
 from pydantic import BaseModel
 
-from yasa_agent.config import Endpoint, Settings
-from yasa_agent.gateway import ModelGatewayError, TieredModelGateway
+from yasasa.config import Endpoint, Settings
+from yasasa.gateway import ModelGatewayError, TieredModelGateway
 
 
 class Reply(BaseModel):

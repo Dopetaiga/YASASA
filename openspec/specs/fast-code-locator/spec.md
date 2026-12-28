@@ -7,7 +7,7 @@
 ## Requirements
 
 ### Requirement: 有界只读分层定位子循环、同信任域与硬深度隔离
-系统 MUST 在 `src/yasa_agent/tools/fast_locator.py` 提供 `FastCodeLocator`，作为审计主 Agent 可选的第 6 项只读工具 `locate_code_context(question, seed_paths=None, max_snippets=4)`。该工具仅在 `enable_fast_locator=True`、非离线且存在 `fast` 端点时注册；子循环复用 `BoundedAgentLoop[LocatorSubmission]`、固定 `tier="fast"`、`max_steps = locator_max_steps`（`1..6`，默认 `4`），硬限定仅 5 项确定性只读工具与 `submit_locations`（硬深度 `depth=1`），并继承父级实际 `strong` 端点的规范化信任域 `(scheme, hostname, port)` 约束子级全部 `fast` 请求与回退。
+系统 MUST 在 `src/yasasa/tools/fast_locator.py` 提供 `FastCodeLocator`，作为审计主 Agent 可选的第 6 项只读工具 `locate_code_context(question, seed_paths=None, max_snippets=4)`。该工具仅在 `enable_fast_locator=True`、非离线且存在 `fast` 端点时注册；子循环复用 `BoundedAgentLoop[LocatorSubmission]`、固定 `tier="fast"`、`max_steps = locator_max_steps`（`1..6`，默认 `4`），硬限定仅 5 项确定性只读工具与 `submit_locations`（硬深度 `depth=1`），并继承父级实际 `strong` 端点的规范化信任域 `(scheme, hostname, port)` 约束子级全部 `fast` 请求与回退。
 
 #### Scenario: 未启用、离线或缺失 fast 端点时不暴露定位工具
 - **WHEN** `enable_fast_locator=False`（默认），或以 `--offline` 运行，或配置中 `fast=[]`

@@ -4,8 +4,8 @@ from html.parser import HTMLParser
 import pytest
 from test_eval_reporting import example_eval, example_evolution
 
-from yasa_agent.eval.reporting import render_eval_html, render_evolution_html
-from yasa_agent.eval.svg_charts import build_baseline_bar_chart, build_evolution_line_chart
+from yasasa.eval.reporting import render_eval_html, render_evolution_html
+from yasasa.eval.svg_charts import build_baseline_bar_chart, build_evolution_line_chart
 
 PAYLOAD = '<script>alert(1)</script><img src="x" onerror="alert(1)">" onload="run()'
 

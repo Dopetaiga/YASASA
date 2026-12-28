@@ -1,4 +1,4 @@
-"""Authoritative Fail-Closed security redaction boundary for YASA-Agent."""
+"""Authoritative Fail-Closed security redaction boundary for yasasa."""
 
 from .redaction import (
     HEADER_FIELD_PATTERN,

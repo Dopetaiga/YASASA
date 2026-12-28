@@ -10,10 +10,10 @@ import httpx
 import pytest
 import yaml
 
-from yasa_agent.cli import execute_audit
-from yasa_agent.config import Settings
-from yasa_agent.models import AuditReport
-from yasa_agent.runner.staging import compute_directory_fingerprint
+from yasasa.cli import execute_audit
+from yasasa.config import Settings
+from yasasa.models import AuditReport
+from yasasa.runner.staging import compute_directory_fingerprint
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 _DEFAULT_SETTINGS = Settings()

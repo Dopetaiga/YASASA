@@ -10,8 +10,8 @@ import httpx
 import pytest
 from pydantic import BaseModel
 
-from yasa_agent.config import Endpoint, Settings
-from yasa_agent.gateway import (
+from yasasa.config import Endpoint, Settings
+from yasasa.gateway import (
     REDACTION_POLICY_VERSION,
     CacheContext,
     ModelGatewayError,
@@ -19,8 +19,8 @@ from yasa_agent.gateway import (
     TieredModelGateway,
     compute_finding_rule_hash,
 )
-from yasa_agent.models import NormalizedFinding, combined_sha256, json_sha256
-from yasa_agent.runner.staging import create_staging_view
+from yasasa.models import NormalizedFinding, combined_sha256, json_sha256
+from yasasa.runner.staging import create_staging_view
 
 
 class Reply(BaseModel):

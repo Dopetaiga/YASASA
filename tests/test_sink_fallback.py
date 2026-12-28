@@ -4,15 +4,15 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from yasa_agent.artifacts import default_rule_path_for_language, load_rule_bundle
-from yasa_agent.languages import JAVASCRIPT_PROFILE, PYTHON_PROFILE
-from yasa_agent.models import NormalizedFinding, TraceHop, compute_finding_id
-from yasa_agent.runner import create_staging_view
-from yasa_agent.runner.sink_fallback import (
+from yasasa.artifacts import default_rule_path_for_language, load_rule_bundle
+from yasasa.languages import JAVASCRIPT_PROFILE, PYTHON_PROFILE
+from yasasa.models import NormalizedFinding, TraceHop, compute_finding_id
+from yasasa.runner import create_staging_view
+from yasasa.runner.sink_fallback import (
     FALLBACK_CHECKER_ID,
     scan_deterministic_sink_fallback,
 )
-from yasa_agent.tools import StagingFileSandbox
+from yasasa.tools import StagingFileSandbox
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -300,7 +300,7 @@ def test_fallback_respects_cumulative_scan_byte_budget_and_timeout(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
-    from yasa_agent.runner import sink_fallback as sf
+    from yasasa.runner import sink_fallback as sf
 
     repo = tmp_path / "budget_repo"
     (repo / "src").mkdir(parents=True)

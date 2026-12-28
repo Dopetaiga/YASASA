@@ -16,8 +16,8 @@ import pytest
 import yaml
 from typer.testing import CliRunner
 
-from yasa_agent.cli import REPORT_MAX_BYTES, app, execute_audit, execute_eval, execute_evolve
-from yasa_agent.eval.models import (
+from yasasa.cli import REPORT_MAX_BYTES, app, execute_audit, execute_eval, execute_evolve
+from yasasa.eval.models import (
     BaselineResult,
     BaselineResultV1,
     EvalReport,
@@ -26,7 +26,7 @@ from yasa_agent.eval.models import (
     EvolutionRunReportV11,
     SplitMetrics,
 )
-from yasa_agent.models import (
+from yasasa.models import (
     AuditReport,
     AuditReportV13,
     AuditVerdict,
@@ -563,7 +563,7 @@ def test_16mib_exact_and_plus_one_byte_publication_notices(
         encoding="utf-8",
     )
 
-    from yasa_agent import cli as cli_mod
+    from yasasa import cli as cli_mod
 
     # Audit: exact 16 MiB -> no notice; +1 byte -> notice, same exit code 0, full report kept
     for idx, (rid, size) in enumerate(
@@ -621,7 +621,7 @@ def test_elapsed_monotonic_clock_across_commands(
 ) -> None:
     import time
 
-    from yasa_agent import cli as cli_mod
+    from yasasa import cli as cli_mod
 
     repo = _seed_repo(tmp_path)
     ds = tmp_path / "ds_elapsed"
@@ -762,9 +762,9 @@ def test_elapsed_monotonic_clock_across_commands(
 
 
 def test_stats_cli_stdout_readonly_anomalies_deletion_and_flags(tmp_path: Path) -> None:
-    from yasa_agent.outcomes import FeedbackRecord, save_feedback
-    from yasa_agent.report import write_reports
-    from yasa_agent.runner.staging import compute_directory_fingerprint
+    from yasasa.outcomes import FeedbackRecord, save_feedback
+    from yasasa.report import write_reports
+    from yasasa.runner.staging import compute_directory_fingerprint
 
     cli = CliRunner()
     # Missing root argument & unsupported --json flag both exit 2
@@ -917,9 +917,9 @@ def test_stats_limits_10001_candidate_dirs_and_unreadable_root(tmp_path: Path) -
 def test_cross_module_default_publication_feedback_stats_and_version_promotion(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import yasa_agent.outcomes as outcomes_mod
-    from yasa_agent.eval.reporting import write_eval_reports, write_evolution_reports
-    from yasa_agent.report import write_reports
+    import yasasa.outcomes as outcomes_mod
+    from yasasa.eval.reporting import write_eval_reports, write_evolution_reports
+    from yasasa.report import write_reports
 
     # 1. Seed repo + CVE-pair manifest + deterministic simulated YASA (no real engine/network)
     repo = _seed_repo(tmp_path)

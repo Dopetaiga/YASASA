@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from yasa_agent.artifacts import (
+from yasasa.artifacts import (
     DEFAULT_PLAYBOOK_RELATIVE_PATHS,
     DEFAULT_RULE_RELATIVE_PATH,
     ArtifactValidationError,
@@ -142,7 +142,7 @@ def test_load_playbooks_rejects_missing_or_empty(tmp_path: Path) -> None:
 
 
 def test_default_jsts_and_updated_python_rule_bundles() -> None:
-    from yasa_agent.artifacts import default_rule_path_for_language
+    from yasasa.artifacts import default_rule_path_for_language
 
     js_bundle = load_rule_bundle([default_rule_path_for_language("javascript")], base_dir=REPO_ROOT)
     assert js_bundle.merged_rules[0]["checkerIds"] == ["taint_flow_js_input"]

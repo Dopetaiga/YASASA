@@ -7,8 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from yasa_agent.runner import create_staging_view
-from yasa_agent.tools import (
+from yasasa.runner import create_staging_view
+from yasasa.tools import (
     StagingFileSandbox,
     ToolDispatcher,
     TurnProtocolError,

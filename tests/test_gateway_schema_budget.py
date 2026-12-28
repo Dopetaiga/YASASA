@@ -6,8 +6,8 @@ import httpx
 import pytest
 from pydantic import BaseModel
 
-from yasa_agent.config import Endpoint, Settings
-from yasa_agent.gateway import (
+from yasasa.config import Endpoint, Settings
+from yasasa.gateway import (
     BudgetExceededError,
     ModelGatewayError,
     SchemaValidationFailedError,

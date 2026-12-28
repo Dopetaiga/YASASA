@@ -1,4 +1,4 @@
-"""Command-line entry point for YASA-Agent (doctor & audit)."""
+"""Command-line entry point for yasasa (doctor & audit)."""
 
 from __future__ import annotations
 
@@ -70,7 +70,7 @@ from .runner import CommandBuilder, YasaPythonRunner, redact_log_text, validate_
 from .security import RedactionError, Redactor, extract_endpoint_secrets
 
 app = typer.Typer(
-    help="YASA-Agent: defensive Python static security auditing CLI (Linux/WSL2).",
+    help="yasasa: defensive Python static security auditing CLI (Linux/WSL2).",
     add_completion=False,
     no_args_is_help=True,
 )
@@ -309,7 +309,7 @@ def execute_audit(
     total_tokens = sum(report.telemetry.tokens_by_tier.values())
 
     summary_lines = [
-        f"YASA-Agent v{__version__} | run_id={report.run_id} | status={report.run_status}",
+        f"yasasa v{__version__} | run_id={report.run_id} | status={report.run_status}",
         f"Findings={len(report.findings)} | HIGH_CONFIDENCE={high_count} | "
         f"FALSE_POSITIVE={fp_count} | NEEDS_REVIEW={review_count} | "
         f"BUDGET_SKIPPED={skipped_count} | LLM_ERROR={err_count}",
@@ -634,7 +634,7 @@ def execute_eval(
         return 1, [scrub_terminal_text(f"INTERNAL_ERROR: {exc}", exp_settings.audit)], None
 
     summary_lines = [
-        f"YASA-Agent Eval v{__version__} | run_id={report.run_id} | status={report.run_status}",
+        f"yasasa Eval v{__version__} | run_id={report.run_id} | status={report.run_status}",
         f"Dataset={report.dataset_name} | Baselines={len(report.baselines)} | "
         f"Tokens={report.total_tokens} ({report.usage_status}) | "
         f"Calls={report.total_llm_calls} | CacheHits={report.cache_hits}",
@@ -730,7 +730,7 @@ def execute_evolve(
 
     accepted_n = sum(1 for r in report.rounds if r.decision == "ACCEPTED" and r.committed)
     summary_lines = [
-        f"YASA-Agent Evolve v{__version__} | run_id={report.run_id} | "
+        f"yasasa Evolve v{__version__} | run_id={report.run_id} | "
         f"status={report.run_status} | stop={report.stop_reason} | dry_run={report.dry_run}",
         f"Rounds={len(report.rounds)} | Committed={accepted_n} | "
         f"UpstreamLeads={len(report.upstream_leads)} | "
@@ -945,7 +945,7 @@ def execute_package_disclosure(
         return 1, [f"INTERNAL_ERROR: {redact_log_text(str(exc))}"], None
 
     lines = [
-        f"YASA-Agent v{__version__} | package-disclosure | output={res.output_dir}",
+        f"yasasa v{__version__} | package-disclosure | output={res.output_dir}",
         f"Eligible={res.eligible_count} | Excluded={res.excluded_count} | "
         f"TargetRootChecked={res.target_root_checked} | Files={len(res.file_sha256)}",
         f"Index={res.index_path} | Manifest={res.manifest_path}",

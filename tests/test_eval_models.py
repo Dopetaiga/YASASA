@@ -6,7 +6,7 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
-from yasa_agent.eval import (
+from yasasa.eval import (
     BaselineResult,
     BaselineResultV1,
     BenchmarkManifest,

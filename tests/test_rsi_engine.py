@@ -11,11 +11,11 @@ from pathlib import Path
 import httpx
 import yaml
 
-from yasa_agent.eval.config import load_experiment_config
-from yasa_agent.eval.dataset import load_benchmark_manifest
-from yasa_agent.eval.models import ArtifactPatch
-from yasa_agent.rsi.engine import run_controlled_evolution
-from yasa_agent.rsi.patcher import ArtifactsSnapshot, snapshot_mutable_artifacts
+from yasasa.eval.config import load_experiment_config
+from yasasa.eval.dataset import load_benchmark_manifest
+from yasasa.eval.models import ArtifactPatch
+from yasasa.rsi.engine import run_controlled_evolution
+from yasasa.rsi.patcher import ArtifactsSnapshot, snapshot_mutable_artifacts
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 

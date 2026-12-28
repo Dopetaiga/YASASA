@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from yasa_agent.models import (
+from yasasa.models import (
     AuditReport,
     AuditVerdict,
     ChecklistItem,
@@ -19,7 +19,7 @@ from yasa_agent.models import (
     TraceHop,
     compute_finding_id,
 )
-from yasa_agent.report import ReportWriteError, write_reports
+from yasasa.report import ReportWriteError, write_reports
 
 
 def _make_report(

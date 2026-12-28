@@ -71,7 +71,7 @@ _EXPERIMENT_INT_KEYS = frozenset(
 _EXPERIMENT_STR_KEYS = frozenset({"proposer_mode"})
 _EXPERIMENT_KEYS = _EXPERIMENT_INT_KEYS | _EXPERIMENT_STR_KEYS
 _ALLOWED_KEYS = Settings.model_fields.keys() | _EXPERIMENT_KEYS
-_PREFIX = "YASA_AGENT_"
+_PREFIX = "YASASA_"
 
 
 def _check_keys(values: Mapping[str, Any]) -> None:

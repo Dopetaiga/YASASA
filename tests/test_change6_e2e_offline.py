@@ -14,7 +14,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict
 from typer.testing import CliRunner
 
-from yasa_agent.agent import (
+from yasasa.agent import (
     AGENT_LOOP_VERSION,
     MAX_RAW_TOOL_CALLS_PER_TURN,
     AgentLoopConfig,
@@ -22,11 +22,11 @@ from yasa_agent.agent import (
     AgentTraceStep,
     BoundedAgentLoop,
 )
-from yasa_agent.cli import app, execute_audit, execute_eval, execute_package_disclosure
-from yasa_agent.config import Endpoint, Settings
-from yasa_agent.eval.config import load_experiment_config
-from yasa_agent.eval.dataset import load_benchmark_manifest
-from yasa_agent.eval.models import (
+from yasasa.cli import app, execute_audit, execute_eval, execute_package_disclosure
+from yasasa.config import Endpoint, Settings
+from yasasa.eval.config import load_experiment_config
+from yasasa.eval.dataset import load_benchmark_manifest
+from yasasa.eval.models import (
     BaselineResult,
     CaseEvalOutcome,
     EvalReport,
@@ -34,10 +34,10 @@ from yasa_agent.eval.models import (
     export_eval_report_v1_json_schema,
     export_evolution_report_json_schema,
 )
-from yasa_agent.eval.reporting import render_eval_html
-from yasa_agent.eval.svg_charts import build_baseline_bar_chart
-from yasa_agent.gateway import TieredModelGateway
-from yasa_agent.models import (
+from yasasa.eval.reporting import render_eval_html
+from yasasa.eval.svg_charts import build_baseline_bar_chart
+from yasasa.gateway import TieredModelGateway
+from yasasa.models import (
     AuditReport,
     AuditReportV11,
     AuditVerdictV11,
@@ -48,11 +48,11 @@ from yasa_agent.models import (
     ScanDiagnostics,
     export_audit_report_v11_json_schema,
 )
-from yasa_agent.rsi.agent_patcher import TrainOnlyEvolutionSandbox
-from yasa_agent.rsi.engine import run_controlled_evolution
-from yasa_agent.rsi.patcher import snapshot_mutable_artifacts
-from yasa_agent.runner import create_staging_view
-from yasa_agent.tools import TOOL_IMPL_VERSION, StagingFileSandbox, ToolDispatcher
+from yasasa.rsi.agent_patcher import TrainOnlyEvolutionSandbox
+from yasasa.rsi.engine import run_controlled_evolution
+from yasasa.rsi.patcher import snapshot_mutable_artifacts
+from yasasa.runner import create_staging_view
+from yasasa.tools import TOOL_IMPL_VERSION, StagingFileSandbox, ToolDispatcher
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -95,8 +95,8 @@ def test_historical_frozen_schemas_byte_sha256_unchanged() -> None:
         (schemas_dir / "evolution_report_v1.0.schema.json").read_text(encoding="utf-8")
     )
     # Also verify newly frozen AuditReport 1.2 and EvalReport 1.1 schemas match exports!
-    from yasa_agent.eval.models import export_eval_report_json_schema
-    from yasa_agent.models import export_audit_report_json_schema
+    from yasasa.eval.models import export_eval_report_json_schema
+    from yasasa.models import export_audit_report_json_schema
 
     assert export_audit_report_json_schema() == json.loads(
         (schemas_dir / "audit_report_v1.2.schema.json").read_text(encoding="utf-8")
