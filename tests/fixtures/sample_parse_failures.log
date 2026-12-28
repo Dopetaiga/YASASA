@@ -1,0 +1,4 @@
+[INFO] Starting PythonAnalyzer
+[WARN] Failed to parse file: app/legacy_syntax.py - unexpected token in except clause
+[ERROR] Syntax error in file app/bad_expr.py: line 36 unexpected ','
+[INFO] Finished analysis
