@@ -150,10 +150,27 @@ def test_default_jsts_and_updated_python_rule_bundles() -> None:
     assert {"child_process.exec", "fs.readFileSync", "fetch", "axios.get"}.issubset(js_sinks)
 
     py_bundle = load_rule_bundle([default_rule_path_for_language("python")], base_dir=REPO_ROOT)
-    py_sinks = {item["fsig"] for item in py_bundle.merged_rules[0]["sinks"]["FuncCallTaintSink"]}
+    py_sinks = {
+        item["fsig"]: item for item in py_bundle.merged_rules[0]["sinks"]["FuncCallTaintSink"]
+    }
+    expected_httpx2 = {
+        "httpx2.get": [0],
+        "httpx2.post": [0],
+        "httpx2.request": [1],
+        "httpx2.Client.get": [0],
+        "httpx2.Client.post": [0],
+        "httpx2.Client.request": [1],
+        "httpx2.AsyncClient.get": [0],
+        "httpx2.AsyncClient.post": [0],
+        "httpx2.AsyncClient.request": [1],
+    }
     assert {
         "urllib3.PoolManager.request",
         "urllib3.request",
         "aiohttp.ClientSession.get",
         "aiohttp.ClientSession.request",
+        *expected_httpx2.keys(),
     }.issubset(py_sinks)
+    for fsig, expected_args in expected_httpx2.items():
+        assert py_sinks[fsig]["args"] == expected_args
+        assert py_sinks[fsig]["attribute"] == "CWE-918:SSRF"
