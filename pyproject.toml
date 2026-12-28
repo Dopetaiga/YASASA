@@ -3,7 +3,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "yasa-agent"
+name = "yasasa"
 version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
@@ -16,13 +16,13 @@ dependencies = [
 ]
 
 [project.scripts]
-yasa-agent = "yasa_agent.cli:app"
+yasasa = "yasasa.cli:app"
 
 [dependency-groups]
 dev = ["pytest", "ruff"]
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/yasa_agent"]
+packages = ["src/yasasa"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

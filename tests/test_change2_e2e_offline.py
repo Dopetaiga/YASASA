@@ -11,10 +11,10 @@ from pathlib import Path
 import httpx
 import yaml
 
-from yasa_agent.cli import execute_eval, execute_evolve
-from yasa_agent.eval.dataset import load_benchmark_manifest
-from yasa_agent.eval.models import EvalReport, EvolutionRunReport
-from yasa_agent.rsi.attribution import HoldoutLeakageError, assert_train_cases_only
+from yasasa.cli import execute_eval, execute_evolve
+from yasasa.eval.dataset import load_benchmark_manifest
+from yasasa.eval.models import EvalReport, EvolutionRunReport
+from yasasa.rsi.attribution import HoldoutLeakageError, assert_train_cases_only
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 OFFLINE_MANIFEST = REPO_ROOT / "benchmarks" / "offline_mvp_pairs" / "manifest.yaml"

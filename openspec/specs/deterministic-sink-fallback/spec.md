@@ -7,7 +7,7 @@
 ## Requirements
 
 ### Requirement: 0-Token 确定性高危 Sink 兜底扫描与精准降噪
-系统 MUST 在 `src/yasa_agent/runner/sink_fallback.py` 提供基于 `StagingFileSandbox`（`dir_fd + O_NOFOLLOW`、`262_144` 字节单文件、读取前累计 `2 MiB` 硬预算透传、500 文件、协作式 `2.0s` 超时、AST 深度 64 与 10,000 节点上限）的纯 Python 0-Token 确定性 Sink 扫描器，支持别名解析、常量/正则/HTTP 字典接收者黑名单降噪、4 档软风险子分级、分层攻击面热度排序与单文件多样性配额（生产池优先完成每文件 `<= 2` 与回填），输出标准 `NormalizedFinding`。
+系统 MUST 在 `src/yasasa/runner/sink_fallback.py` 提供基于 `StagingFileSandbox`（`dir_fd + O_NOFOLLOW`、`262_144` 字节单文件、读取前累计 `2 MiB` 硬预算透传、500 文件、协作式 `2.0s` 超时、AST 深度 64 与 10,000 节点上限）的纯 Python 0-Token 确定性 Sink 扫描器，支持别名解析、常量/正则/HTTP 字典接收者黑名单降噪、4 档软风险子分级、分层攻击面热度排序与单文件多样性配额（生产池优先完成每文件 `<= 2` 与回填），输出标准 `NormalizedFinding`。
 
 #### Scenario: Python 与 JS/TS 非常量危险调用精准提取且常量与重名调用被过滤
 - **WHEN** 授权 Python 文件含 `import subprocess as sp; sp.run(cmd, shell=True)`、常量 `sp.run(["git", "status"], shell=False)`、`from pathlib import Path; config_path.open("w")`、`import aiohttp` 同时调用字典 `handlers.get(key)` 与客户端 `s.get(url)`，授权 TypeScript 文件含 `import { exec as runCmd } from "node:child_process"; runCmd(\`git \${arg}\`)`、静态模板 `runCmd(\`git status\`)` 与正则 `/foo/.exec(s)`

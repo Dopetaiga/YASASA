@@ -11,10 +11,10 @@ from pathlib import Path
 
 import pytest
 
-from yasa_agent.artifacts import default_rule_path_for_language
-from yasa_agent.config import Settings
-from yasa_agent.languages import JAVASCRIPT_PROFILE, PYTHON_PROFILE
-from yasa_agent.runner import (
+from yasasa.artifacts import default_rule_path_for_language
+from yasasa.config import Settings
+from yasasa.languages import JAVASCRIPT_PROFILE, PYTHON_PROFILE
+from yasasa.runner import (
     YasaPythonRunner,
     compute_directory_fingerprint,
     create_staging_view,
@@ -123,7 +123,7 @@ def test_sharded_scan_isolates_single_shard_timeout_into_partial_and_merges_find
 
 
 def test_select_files_for_shards_respects_root_and_component_boundaries() -> None:
-    from yasa_agent.runner import SourceShard, select_files_for_shards
+    from yasasa.runner import SourceShard, select_files_for_shards
 
     accessible = frozenset(
         {
@@ -178,7 +178,7 @@ def test_linux_pdeathsig_reaps_grandchild_when_parent_sigkilled(tmp_path: Path) 
     parent_script = tmp_path / "parent_driver.py"
     parent_script.write_text(
         "import pathlib, sys\n"
-        "from yasa_agent.runner.executor import run_isolated_subprocess\n"
+        "from yasasa.runner.executor import run_isolated_subprocess\n"
         f"pid_file = pathlib.Path({str(pid_file)!r})\n"
         "child_code = (\n"
         "    'import os, pathlib, time; '\n"

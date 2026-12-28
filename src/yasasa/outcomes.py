@@ -700,7 +700,7 @@ def format_outcome_stats(stats: OutcomeStats) -> str:
     reasons_str = ", ".join(f"{k}={v}" for k, v in stats.no_action_reasons.items()) or "none"
 
     lines = [
-        "YASA-Agent Local Report Outcomes Summary",
+        "yasasa Local Report Outcomes Summary",
         f"Valid runs: {stats.valid_runs} ({kinds_str})",
         f"Feedback coverage: {_format_rate(stats.valid_feedback_runs, stats.valid_runs)} | "
         f"missing_feedback={stats.unreviewed_runs} | "

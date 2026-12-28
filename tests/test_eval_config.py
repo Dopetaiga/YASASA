@@ -7,9 +7,9 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
-from yasa_agent.config import Settings
-from yasa_agent.eval import ExperimentSettings, load_experiment_config
-from yasa_agent.models import json_sha256
+from yasasa.config import Settings
+from yasasa.eval import ExperimentSettings, load_experiment_config
+from yasasa.models import json_sha256
 
 
 def test_defaults() -> None:
@@ -31,9 +31,9 @@ def test_defaults() -> None:
 )
 def test_locator_environment(raw: str, enabled: bool) -> None:
     env = {
-        "YASA_AGENT_MAX_READONLY_CALLS_PER_TURN": "16",
-        "YASA_AGENT_LOCATOR_MAX_STEPS": "1",
-        "YASA_AGENT_ENABLE_FAST_LOCATOR": raw,
+        "YASASA_MAX_READONLY_CALLS_PER_TURN": "16",
+        "YASASA_LOCATOR_MAX_STEPS": "1",
+        "YASASA_ENABLE_FAST_LOCATOR": raw,
     }
     config = load_experiment_config(environ=env)
     assert config.audit.max_readonly_calls_per_turn == 16
@@ -52,13 +52,13 @@ def test_mixed_yaml_and_field_priority(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     env = {
-        "YASA_AGENT_YAML_PATH": str(tmp_path / "nonexistent"),
-        "YASA_AGENT_EVAL_MAX_LLM_CALLS": "10",
-        "YASA_AGENT_EVAL_MAX_TOTAL_TOKENS": "0",
-        "YASA_AGENT_MAX_LLM_CALLS": "3",
-        "YASA_AGENT_YASA_TIMEOUT_SECONDS": "45",
-        "YASA_AGENT_FAST": '[{"base_url":"https://example.org/v1","model":"env"}]',
-        "YASA_AGENT_EXCLUDED_DIRS": '["docs"]',
+        "YASASA_YAML_PATH": str(tmp_path / "nonexistent"),
+        "YASASA_EVAL_MAX_LLM_CALLS": "10",
+        "YASASA_EVAL_MAX_TOTAL_TOKENS": "0",
+        "YASASA_MAX_LLM_CALLS": "3",
+        "YASASA_YASA_TIMEOUT_SECONDS": "45",
+        "YASASA_FAST": '[{"base_url":"https://example.org/v1","model":"env"}]',
+        "YASASA_EXCLUDED_DIRS": '["docs"]',
         "UNRELATED": "ignored",
     }
     cli = {
@@ -85,10 +85,10 @@ def test_yaml_from_environment_is_read_once(
     path = tmp_path / "mixed.yaml"
     path.write_text("evolve_max_total_tokens: 0\nyasa_timeout_seconds: 9\n", encoding="utf-8")
     for key in os.environ:
-        if key.upper().startswith("YASA_AGENT_"):
+        if key.upper().startswith("YASASA_"):
             monkeypatch.delenv(key)
-    monkeypatch.setenv("YASA_AGENT_YAML_PATH", str(path))
-    monkeypatch.setenv("YASA_AGENT_MAX_TOTAL_TOKENS", "8")
+    monkeypatch.setenv("YASASA_YAML_PATH", str(path))
+    monkeypatch.setenv("YASASA_MAX_TOTAL_TOKENS", "8")
     before = dict(os.environ)
     with patch.object(yaml, "safe_load", wraps=yaml.safe_load) as read:
         config = load_experiment_config()
@@ -136,15 +136,15 @@ def test_invalid_yaml(tmp_path: Path, content: str) -> None:
 @pytest.mark.parametrize(
     "env",
     [
-        {"YASA_AGENT_UNKNOWN": "1"},
-        {"YASA_AGENT_MAX_READONLY_CALLS_PER_TURN": "false"},
-        {"YASA_AGENT_LOCATOR_MAX_STEPS": "1.0"},
-        {"YASA_AGENT_ENABLE_FAST_LOCATOR": "yes"},
-        {"YASA_AGENT_ENABLE_FAST_LOCATOR": "private-value"},
-        {"YASA_AGENT_FAST": "[private-value"},
-        {"YASA_AGENT_STRONG": "{}"},
-        {"YASA_AGENT_EVOLVE_MAX_LLM_CALLS": "-1"},
-        {"YASA_AGENT_EVAL_MAX_TOTAL_TOKENS": "private-value"},
+        {"YASASA_UNKNOWN": "1"},
+        {"YASASA_MAX_READONLY_CALLS_PER_TURN": "false"},
+        {"YASASA_LOCATOR_MAX_STEPS": "1.0"},
+        {"YASASA_ENABLE_FAST_LOCATOR": "yes"},
+        {"YASASA_ENABLE_FAST_LOCATOR": "private-value"},
+        {"YASASA_FAST": "[private-value"},
+        {"YASASA_STRONG": "{}"},
+        {"YASASA_EVOLVE_MAX_LLM_CALLS": "-1"},
+        {"YASASA_EVAL_MAX_TOTAL_TOKENS": "private-value"},
     ],
 )
 def test_invalid_env(env: dict[str, str]) -> None:

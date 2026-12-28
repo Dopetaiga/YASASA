@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from yasa_agent.eval.dataset import DatasetConfigError, load_benchmark_manifest
+from yasasa.eval.dataset import DatasetConfigError, load_benchmark_manifest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 OFFLINE_MANIFEST = REPO_ROOT / "benchmarks" / "offline_mvp_pairs" / "manifest.yaml"

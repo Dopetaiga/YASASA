@@ -9,13 +9,13 @@ from pathlib import Path
 
 import pytest
 
-from yasa_agent.eval.models import ArtifactPatch, BaselineResult, SplitMetrics
-from yasa_agent.rsi.gatekeeper import (
+from yasasa.eval.models import ArtifactPatch, BaselineResult, SplitMetrics
+from yasasa.rsi.gatekeeper import (
     CommitAbortError,
     commit_accepted_patch,
     evaluate_gate_decision,
 )
-from yasa_agent.rsi.patcher import snapshot_mutable_artifacts
+from yasasa.rsi.patcher import snapshot_mutable_artifacts
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 

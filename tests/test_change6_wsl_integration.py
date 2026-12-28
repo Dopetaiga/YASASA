@@ -9,18 +9,18 @@ from typing import Any
 import httpx
 import pytest
 
-from yasa_agent.config import Endpoint, Settings
-from yasa_agent.eval.dataset import load_benchmark_manifest
-from yasa_agent.eval.models import FailureAttribution
-from yasa_agent.gateway import TieredModelGateway
-from yasa_agent.languages import JAVASCRIPT_PROFILE, PYTHON_PROFILE
-from yasa_agent.rsi.agent_patcher import BoundedEvolutionAgent
-from yasa_agent.rsi.patcher import (
+from yasasa.config import Endpoint, Settings
+from yasasa.eval.dataset import load_benchmark_manifest
+from yasasa.eval.models import FailureAttribution
+from yasasa.gateway import TieredModelGateway
+from yasasa.languages import JAVASCRIPT_PROFILE, PYTHON_PROFILE
+from yasasa.rsi.agent_patcher import BoundedEvolutionAgent
+from yasasa.rsi.patcher import (
     apply_and_precheck_candidate,
     create_candidate_workspace,
     snapshot_mutable_artifacts,
 )
-from yasa_agent.runner import YasaPythonRunner
+from yasasa.runner import YasaPythonRunner
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BENCH_ROOT = REPO_ROOT / "benchmarks" / "real_cve_pairs_v1"

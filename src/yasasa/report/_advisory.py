@@ -72,7 +72,7 @@ def render_advisory_markdown(
         f"# Security Advisory Draft: {_inline(finding.cwe_tag)} in `{_inline(finding.sink_file)}`",
         "",
         f"> **Disclosure & Transparency Note**: This draft was produced by {channel_desc} "
-        "(`YASA-Agent`). It contains **no exploit "
+        "(`yasasa`). It contains **no exploit "
         "payloads or attack scripts**. Please confirm every item in the 2-minute maintainer "
         "checklist manually before submitting to upstream maintainers.",
         "",

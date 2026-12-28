@@ -7,12 +7,12 @@
 ## Requirements
 
 ### Requirement: 独立实验配置
-`eval` 与 `evolve` MUST 使用独立的 `ExperimentSettings` 组合 `audit: Settings`（含新增 `max_readonly_calls_per_turn`、`enable_fast_locator` 与 `locator_max_steps`）及四个非负预算字段，保持 `extra="forbid"` 不变。环境变量拆分加载器 MUST 同步识别新增整型与布尔键并严拒整数位 `bool`，采用 `YASA_AGENT_` 前缀和逐字段 `CLI > 环境变量 > YAML > 默认值` 优先级。
+`eval` 与 `evolve` MUST 使用独立的 `ExperimentSettings` 组合 `audit: Settings`（含新增 `max_readonly_calls_per_turn`、`enable_fast_locator` 与 `locator_max_steps`）及四个非负预算字段，保持 `extra="forbid"` 不变。环境变量拆分加载器 MUST 同步识别新增整型与布尔键并严拒整数位 `bool`，采用 `YASASA_` 前缀和逐字段 `CLI > 环境变量 > YAML > 默认值` 优先级。
 
 #### Scenario: 默认值与显式零值
 - **WHEN** 未提供实验覆盖值
 - **THEN** `eval_max_llm_calls=100`、`eval_max_total_tokens=500_000`、`evolve_max_llm_calls=150`、`evolve_max_total_tokens=800_000`、`audit.max_readonly_calls_per_turn=8`、`audit.enable_fast_locator=false`、`audit.locator_max_steps=4`
-- **AND** 若 YAML 调用上限为 20、`YASA_AGENT_EVAL_MAX_LLM_CALLS=10` 且 CLI 显式传 0，则 eval 取 0。命令任一预算为 0 均禁止外部 LLM 请求
+- **AND** 若 YAML 调用上限为 20、`YASASA_EVAL_MAX_LLM_CALLS=10` 且 CLI 显式传 0，则 eval 取 0。命令任一预算为 0 均禁止外部 LLM 请求
 
 #### Scenario: 同一 YAML 混合配置
 - **WHEN** YAML 同时提供 `yasa_timeout_seconds`、`max_readonly_calls_per_turn`、`enable_fast_locator` 与 `evolve_max_total_tokens`
@@ -23,11 +23,11 @@
 两命令 MUST 支持 `--dataset`、`--output`、`--offline`，在目标仓与原资产外的 `<dir>/<run_id>/` 写出结果，默认根目录为 `eval_runs/`。`evolve` 另支持 `--max-rounds` 和 `--dry-run`，演练仍执行副本门禁并导出报告。
 
 #### Scenario: 评测输出
-- **WHEN** 执行 `yasa-agent eval --dataset <manifest> --output <dir>`
+- **WHEN** 执行 `yasasa eval --dataset <manifest> --output <dir>`
 - **THEN** 写入 `<dir>/<run_id>/eval_report.{json,md,html}`，不生成轮次账本或线索文档
 
 #### Scenario: 进化输出
-- **WHEN** 执行 `yasa-agent evolve --dataset <manifest> --output <dir> --max-rounds 1 --dry-run`
+- **WHEN** 执行 `yasasa evolve --dataset <manifest> --output <dir> --max-rounds 1 --dry-run`
 - **THEN** 写入 `<dir>/<run_id>/evolution_report.{json,md,html}`、同目录的 `yasa_engine_leads.md` 与实际发生的 `round_<k>/` 账本。仅 `eval/reporting.py` 写出线索文档，无线索时明确显示为空
 
 ### Requirement: 退出码和部分写入可见性

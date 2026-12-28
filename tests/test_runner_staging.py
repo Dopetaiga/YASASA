@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from yasa_agent.runner.staging import compute_directory_fingerprint, create_staging_view
+from yasasa.runner.staging import compute_directory_fingerprint, create_staging_view
 
 
 def _seed_sample_repo(repo: Path) -> None:
@@ -106,7 +106,7 @@ def test_skips_out_of_root_broken_and_cyclic_symlinks(tmp_path: Path) -> None:
 def test_model_accessible_whitelist_excludes_sensitive_hidden_dir_symlinks_and_oversized(
     tmp_path: Path,
 ) -> None:
-    from yasa_agent.runner import MODEL_ACCESS_MAX_BYTES, validate_output_dir
+    from yasasa.runner import MODEL_ACCESS_MAX_BYTES, validate_output_dir
 
     repo = tmp_path / "repo"
     (repo / "app").mkdir(parents=True)

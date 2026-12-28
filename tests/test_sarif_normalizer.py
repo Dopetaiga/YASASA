@@ -5,8 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from yasa_agent.models import compute_finding_id
-from yasa_agent.runner.normalizer import (
+from yasasa.models import compute_finding_id
+from yasasa.runner.normalizer import (
     evaluate_scan_outputs,
     normalize_sarif,
     parse_parse_failures,

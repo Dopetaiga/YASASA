@@ -4,8 +4,8 @@ from pathlib import Path
 
 import pytest
 
-from yasa_agent.eval import reporting
-from yasa_agent.eval.models import (
+from yasasa.eval import reporting
+from yasasa.eval.models import (
     BaselineResult,
     BaselineResultV1,
     EvalReport,
@@ -15,7 +15,7 @@ from yasa_agent.eval.models import (
     SplitMetrics,
     parse_eval_report_json,
 )
-from yasa_agent.eval.reporting import (
+from yasasa.eval.reporting import (
     render_eval_html,
     render_eval_markdown,
     render_evolution_html,
@@ -27,7 +27,7 @@ from yasa_agent.eval.reporting import (
     write_eval_reports,
     write_evolution_reports,
 )
-from yasa_agent.report import ReportWriteError
+from yasasa.report import ReportWriteError
 
 USAGE = dict(tokens_by_tier={"fast": 18}, cache_hits=2, cache_misses=1, usage_status="actual")
 ROOT = dict(

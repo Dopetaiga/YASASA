@@ -9,8 +9,8 @@ from pathlib import Path
 
 import pytest
 
-from yasa_agent.eval.models import ArtifactPatch
-from yasa_agent.rsi.patcher import (
+from yasasa.eval.models import ArtifactPatch
+from yasasa.rsi.patcher import (
     ImmutableCoreViolationError,
     apply_and_precheck_candidate,
     create_candidate_workspace,
@@ -31,7 +31,7 @@ def _copy_artifacts_repo(tmp_path: Path) -> Path:
 @pytest.mark.parametrize(
     ("bad_path", "kind"),
     [
-        ("src/yasa_agent/pipeline/state_machine.py", "rule_json"),
+        ("src/yasasa/pipeline/state_machine.py", "rule_json"),
         ("../pyproject.toml", "rule_json"),
         ("/etc/passwd", "rule_json"),
         ("artifacts/rules/nested/extra.json", "rule_json"),

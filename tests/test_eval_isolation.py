@@ -8,9 +8,9 @@ from pathlib import Path
 
 import pytest
 
-from yasa_agent.eval.dataset import DatasetConfigError, export_case_snapshots
-from yasa_agent.eval.models import CvePairCase
-from yasa_agent.runner.staging import compute_directory_fingerprint
+from yasasa.eval.dataset import DatasetConfigError, export_case_snapshots
+from yasasa.eval.models import CvePairCase
+from yasasa.runner.staging import compute_directory_fingerprint
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 OFFLINE_DIR = REPO_ROOT / "benchmarks" / "offline_mvp_pairs"

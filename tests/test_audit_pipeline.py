@@ -8,10 +8,10 @@ from pathlib import Path
 
 import httpx
 
-from yasa_agent.config import Endpoint, Settings
-from yasa_agent.gateway import TieredModelGateway
-from yasa_agent.pipeline import AuditPipeline
-from yasa_agent.runner import YasaPythonRunner
+from yasasa.config import Endpoint, Settings
+from yasasa.gateway import TieredModelGateway
+from yasasa.pipeline import AuditPipeline
+from yasasa.runner import YasaPythonRunner
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 

@@ -14,7 +14,7 @@
 - **THEN** 系统 MUST 依次完成全部状态转换并在运行追踪日志中记录每个状态的耗时与进出条数，同时在报告中记录生效的 `audit_mode`
 
 #### Scenario: YASA 子进程最小环境变量隔离
-- **WHEN** 宿主机环境变量存在 `YASA_AGENT_FAST`、`OPENAI_API_KEY` 等敏感凭据并执行 `yasa` 探测或扫描
+- **WHEN** 宿主机环境变量存在 `YASASA_FAST`、`OPENAI_API_KEY` 等敏感凭据并执行 `yasa` 探测或扫描
 - **THEN** `probe_version()` 与 `run_scan()` 子进程环境 MUST 均仅包含最小白名单变量（如 `PATH`、`HOME`、`USER`、`LANG`、`LC_ALL`、`TMPDIR`、`TZ`、`YASA_EP_MEM_LIMIT_DELTA_MB`），不包含任何模型凭据或未知宿主密钥变量
 
 #### Scenario: YASA 扫描产出 0 条告警时短路后续 LLM 阶段

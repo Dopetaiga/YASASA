@@ -6,15 +6,15 @@ from datetime import UTC, datetime
 
 import pytest
 
-from yasa_agent.eval.models import CvePairCase
-from yasa_agent.eval.scorer import (
+from yasasa.eval.models import CvePairCase
+from yasasa.eval.scorer import (
     FROZEN_AUDIT_REPORT_VERSIONS,
     ContractVersionError,
     aggregate_split_metrics,
     score_case_pair,
     validate_frozen_audit_report,
 )
-from yasa_agent.models import (
+from yasasa.models import (
     AnyAuditReport,
     AuditReport,
     AuditReportV1,

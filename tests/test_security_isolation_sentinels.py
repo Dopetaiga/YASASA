@@ -10,9 +10,9 @@ import httpx
 import pytest
 import yaml
 
-from yasa_agent.cli import execute_audit
-from yasa_agent.config import Endpoint, Settings
-from yasa_agent.eval.models import (
+from yasasa.cli import execute_audit
+from yasasa.config import Endpoint, Settings
+from yasasa.eval.models import (
     BaselineResult,
     BaselineResultV1,
     EvalReport,
@@ -21,10 +21,10 @@ from yasa_agent.eval.models import (
     SplitMetrics,
     UpstreamEngineLead,
 )
-from yasa_agent.eval.reporting import write_eval_reports, write_evolution_reports
-from yasa_agent.gateway import TieredModelGateway
-from yasa_agent.gateway.errors import ModelGatewayError
-from yasa_agent.runner.staging import compute_directory_fingerprint
+from yasasa.eval.reporting import write_eval_reports, write_evolution_reports
+from yasasa.gateway import TieredModelGateway
+from yasasa.gateway.errors import ModelGatewayError
+from yasasa.runner.staging import compute_directory_fingerprint
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -102,7 +102,7 @@ def test_full_chain_security_isolation_zero_leakage(
 
     # Inject sensitive host environment variables that MUST NOT reach yasa subprocess
     monkeypatch.setenv("OPENAI_API_KEY", SENTINEL_HOST_ENV_KEY)
-    monkeypatch.setenv("YASA_AGENT_CUSTOM_SECRET", SENTINEL_HOST_ENV_KEY)
+    monkeypatch.setenv("YASASA_CUSTOM_SECRET", SENTINEL_HOST_ENV_KEY)
     caller_cwd = tmp_path / "caller_cwd"
     caller_cwd.mkdir()
     monkeypatch.chdir(caller_cwd)
@@ -356,10 +356,10 @@ def test_full_chain_security_isolation_zero_leakage(
         [s.model_dump() for s in report.verdicts[0].investigation_trace]
     )
 
-    # 2. Subprocess env: ZERO host API keys / YASA_AGENT_* variables
+    # 2. Subprocess env: ZERO host API keys / YASASA_* variables
     captured_env = json.loads(captured_env_file.read_text(encoding="utf-8"))
     assert "OPENAI_API_KEY" not in captured_env
-    assert "YASA_AGENT_CUSTOM_SECRET" not in captured_env
+    assert "YASASA_CUSTOM_SECRET" not in captured_env
     _assert_zero_sentinels(json.dumps(captured_env), "subprocess_env")
 
     # 3. SQLite cache raw bytes: ZERO sentinels

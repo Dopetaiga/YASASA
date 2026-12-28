@@ -7,10 +7,10 @@ from pathlib import Path
 
 import pytest
 
-from yasa_agent.artifacts import DEFAULT_RULE_RELATIVE_PATH
-from yasa_agent.config import Settings
-from yasa_agent.runner.executor import YasaPythonRunner
-from yasa_agent.runner.staging import compute_directory_fingerprint
+from yasasa.artifacts import DEFAULT_RULE_RELATIVE_PATH
+from yasasa.config import Settings
+from yasasa.runner.executor import YasaPythonRunner
+from yasasa.runner.staging import compute_directory_fingerprint
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -168,7 +168,7 @@ def test_subprocess_uses_minimal_env_whitelist_isolating_host_secrets(
     target = _make_target(tmp_path)
     monkeypatch.setenv("OPENAI_API_KEY", "sk-host-leak-test-999999")
     monkeypatch.setenv(
-        "YASA_AGENT_FAST",
+        "YASASA_FAST",
         '[{"base_url":"http://127.0.0.1:3425/v1","model":"m","api_key":"sk-yasa-leak-888888"}]',
     )
 
@@ -199,7 +199,7 @@ out_dir = pathlib.Path(sys.argv[sys.argv.index("--report") + 1])
     assert ver == "0.2.30-env-test"
     probe_env = json.loads(env_dump_file.read_text(encoding="utf-8"))
     assert "OPENAI_API_KEY" not in probe_env
-    assert "YASA_AGENT_FAST" not in probe_env
+    assert "YASASA_FAST" not in probe_env
 
     res = runner.run_scan(
         target,
@@ -210,7 +210,7 @@ out_dir = pathlib.Path(sys.argv[sys.argv.index("--report") + 1])
     assert res.diagnostics.run_status == "COMPLETED"
     scan_env = json.loads(env_dump_file.read_text(encoding="utf-8"))
     assert "OPENAI_API_KEY" not in scan_env
-    assert "YASA_AGENT_FAST" not in scan_env
+    assert "YASASA_FAST" not in scan_env
     assert scan_env["YASA_EP_MEM_LIMIT_DELTA_MB"] == "512"
 
 
@@ -239,8 +239,8 @@ def test_probe_version_uses_isolated_temp_cwd(tmp_path: Path, monkeypatch: objec
 def test_javascript_profile_zero_uast4py_and_default_checker_id(tmp_path: Path) -> None:
     import json
 
-    from yasa_agent.artifacts import default_rule_path_for_language
-    from yasa_agent.languages import JAVASCRIPT_PROFILE
+    from yasasa.artifacts import default_rule_path_for_language
+    from yasasa.languages import JAVASCRIPT_PROFILE
 
     target = tmp_path / "ts_target"
     (target / "src").mkdir(parents=True)

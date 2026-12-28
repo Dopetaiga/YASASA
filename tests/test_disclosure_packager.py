@@ -8,14 +8,14 @@ from pathlib import Path
 
 import pytest
 
-from yasa_agent.report import (
+from yasasa.report import (
     DisclosureConfigError,
     DisclosurePackageResult,
     ReportWriteError,
     _disclosure,
     package_disclosure_bundle,
 )
-from yasa_agent.security import RedactionError, Redactor
+from yasasa.security import RedactionError, Redactor
 
 _RUN = dict(
     run_id="fixture-run",

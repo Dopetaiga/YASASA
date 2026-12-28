@@ -1,4 +1,4 @@
-"""Tests for yasa-agent CLI (doctor, audit, exit codes 0/1/2/3/4/5, cwd isolation, redaction)."""
+"""Tests for yasasa CLI (doctor, audit, exit codes 0/1/2/3/4/5, cwd isolation, redaction)."""
 
 from __future__ import annotations
 
@@ -9,8 +9,8 @@ import httpx
 import yaml
 from typer.testing import CliRunner
 
-from yasa_agent.cli import app, execute_audit, execute_doctor
-from yasa_agent.models import AuditReport
+from yasasa.cli import app, execute_audit, execute_doctor
+from yasasa.models import AuditReport
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CLI = CliRunner()
@@ -187,7 +187,7 @@ def test_audit_exit_codes_0_2_3_4_5_and_terminal_redaction(tmp_path: Path) -> No
     AuditReport.model_validate_json((run_dir0 / "audit_report.json").read_text(encoding="utf-8"))
 
     # Exit 2: CONFIG_ERROR (output_dir inside target repo -> ZERO files written inside repo!)
-    from yasa_agent.runner import compute_directory_fingerprint
+    from yasasa.runner import compute_directory_fingerprint
 
     before_repo_fp = compute_directory_fingerprint(repo)
     inside_out = repo / "inside_report"

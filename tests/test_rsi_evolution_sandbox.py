@@ -8,11 +8,11 @@ from pathlib import Path
 import pytest
 import yaml
 
-from yasa_agent.eval.dataset import load_benchmark_manifest
-from yasa_agent.languages import PYTHON_PROFILE
-from yasa_agent.rsi.agent_patcher import TrainOnlyEvolutionSandbox
-from yasa_agent.rsi.attribution import HoldoutLeakageError
-from yasa_agent.rsi.patcher import snapshot_mutable_artifacts
+from yasasa.eval.dataset import load_benchmark_manifest
+from yasasa.languages import PYTHON_PROFILE
+from yasasa.rsi.agent_patcher import TrainOnlyEvolutionSandbox
+from yasasa.rsi.attribution import HoldoutLeakageError
+from yasasa.rsi.patcher import snapshot_mutable_artifacts
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -105,7 +105,7 @@ def test_train_only_sandbox_isolates_holdout_env_symlinks_and_cleans_temp(tmp_pa
             ("list_train_case_files", {"case_id": "h1", "version": "pre"}),
             ("read_train_case_file", {"case_id": "t1", "version": "pre", "file_path": ".env"}),
             ("read_train_case_file", {"case_id": "t1", "version": "pre", "file_path": "link.py"}),
-            ("read_artifact_file", {"rel_path": "src/yasa_agent/cli.py"}),
+            ("read_artifact_file", {"rel_path": "src/yasasa/cli.py"}),
         ):
             denied = sandbox.execute_readonly(
                 step_index=2, tool_call_id="d", tool_name=tool_name, arguments=args

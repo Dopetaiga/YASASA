@@ -70,7 +70,7 @@
 - **THEN** `<dir>/<run_id>/round_<k>/` 各自保留脱敏归因、可用的 Unified Diff、基线与候选指标、前后资产哈希、判定、提交结果、原因及用量来源，最终基线对应首轮提交
 
 ### Requirement: 进化侧 Train-Only 有界补丁提议 Agent
-系统 MUST 在任何归因、基线评测或模型调用前对锁定全清单完成规范化 Train/Holdout 来源重叠校验（覆盖离线、确定性与 Agent 全路径）。`src/yasa_agent/rsi/agent_patcher.py` 基于共享 `BoundedAgentLoop` 提供进化侧有界 Agent，其 `TrainOnlyEvolutionSandbox` 按每个 Train 样本独立的 `language` 与 `include_subdirs` 挂载保留 `via_symlink` 隔离，提供 **5 项 Train-only 确定性只读工具**（含新增 `search_train_case_code`，不暴露子 LLM），并支持多语言 `rules_by_lang` 进化且 Holdout 绝不影响 Train 配置选择。
+系统 MUST 在任何归因、基线评测或模型调用前对锁定全清单完成规范化 Train/Holdout 来源重叠校验（覆盖离线、确定性与 Agent 全路径）。`src/yasasa/rsi/agent_patcher.py` 基于共享 `BoundedAgentLoop` 提供进化侧有界 Agent，其 `TrainOnlyEvolutionSandbox` 按每个 Train 样本独立的 `language` 与 `include_subdirs` 挂载保留 `via_symlink` 隔离，提供 **5 项 Train-only 确定性只读工具**（含新增 `search_train_case_code`，不暴露子 LLM），并支持多语言 `rules_by_lang` 进化且 Holdout 绝不影响 Train 配置选择。
 
 #### Scenario: 进化 Agent 通过最小结构化补丁推断非零参数位并支持双语规则
 - **WHEN** 多语言混合基准中的 Train 失败样本（Python 或 JS/TS）调用多参数危险函数 `run_task(ctx, user_cmd)`（危险参数位于 `args: [1]`），运行 `proposer_mode="agent"`

@@ -9,13 +9,13 @@ from pathlib import Path
 import httpx
 import pytest
 
-from yasa_agent.artifacts import DEFAULT_RULE_RELATIVE_PATH, load_rule_bundle
-from yasa_agent.config import Endpoint, Settings
-from yasa_agent.eval.baselines import CaseReports, UsageSlice
-from yasa_agent.eval.dataset import load_benchmark_manifest
-from yasa_agent.eval.models import CaseEvalOutcome, CvePairCase
-from yasa_agent.gateway import TieredModelGateway
-from yasa_agent.models import (
+from yasasa.artifacts import DEFAULT_RULE_RELATIVE_PATH, load_rule_bundle
+from yasasa.config import Endpoint, Settings
+from yasasa.eval.baselines import CaseReports, UsageSlice
+from yasasa.eval.dataset import load_benchmark_manifest
+from yasasa.eval.models import CaseEvalOutcome, CvePairCase
+from yasasa.gateway import TieredModelGateway
+from yasasa.models import (
     AuditReport,
     AuditVerdict,
     NormalizedFinding,
@@ -25,7 +25,7 @@ from yasa_agent.models import (
     TraceHop,
     compute_finding_id,
 )
-from yasa_agent.rsi.attribution import (
+from yasasa.rsi.attribution import (
     HoldoutLeakageError,
     attribute_train_failures,
 )

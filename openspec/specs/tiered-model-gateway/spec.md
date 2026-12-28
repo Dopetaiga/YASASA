@@ -95,7 +95,7 @@
 - **THEN** 系统 MUST 释放该笔预留，按完整消息与工具结构做非零估算结算并标注单笔 `usage_status="estimated"`。运行级全估算为 `estimated`，全实报为 `actual`，混合为 `mixed`，无请求为 `none`
 
 ### Requirement: 统一模型出站与持久化脱敏边界
-系统 MUST 将全部脱敏正则并集、凭据提取入口、未脱敏残余复检 `contains_unredacted_credential()`（显式排除已遮罩占位符 `'[REDACTED]'`/`"[REDACTED]"` 与普通防御文案裸词）与 `RedactionError` 收敛至 `src/yasa_agent/security/redaction.py`。`RedactionError` 为全链路终止性错误，MUST 穿透工具、父子循环、缓存、审计流水线、报告写出器与 CLI 立即中止，禁止在任何上层吞为 `LLM_ERROR` 或静默忽略。
+系统 MUST 将全部脱敏正则并集、凭据提取入口、未脱敏残余复检 `contains_unredacted_credential()`（显式排除已遮罩占位符 `'[REDACTED]'`/`"[REDACTED]"` 与普通防御文案裸词）与 `RedactionError` 收敛至 `src/yasasa/security/redaction.py`。`RedactionError` 为全链路终止性错误，MUST 穿透工具、父子循环、缓存、审计流水线、报告写出器与 CLI 立即中止，禁止在任何上层吞为 `LLM_ERROR` 或静默忽略。
 
 #### Scenario: 源码内嵌私钥或模拟令牌触发统一脱敏
 - **WHEN** 授权源码、工具观察、报告字段或披露包出现 `sk-first`、`Authorization: Token 'quoted credential'`、PEM 私钥块或 `password = "secret123"`，以及正常英文说明 `"Ensure authorization checks are enforced"`

@@ -6,13 +6,13 @@ import httpx
 import pytest
 from pydantic import BaseModel
 
-from yasa_agent.config import Endpoint, Settings
-from yasa_agent.gateway import TieredModelGateway
-from yasa_agent.gateway.redaction import (
+from yasasa.config import Endpoint, Settings
+from yasasa.gateway import TieredModelGateway
+from yasasa.gateway.redaction import (
     REDACTION_POLICY_VERSION as GATEWAY_REDACTION_VERSION,
 )
-from yasa_agent.gateway.redaction import RedactionError as GatewayRedactionError
-from yasa_agent.security import (
+from yasasa.gateway.redaction import RedactionError as GatewayRedactionError
+from yasasa.security import (
     REDACTED_TOKEN,
     REDACTION_POLICY_VERSION,
     RedactionError,

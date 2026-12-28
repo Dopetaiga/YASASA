@@ -44,7 +44,7 @@ def _strict_env_value(key: str, value: str) -> int | bool:
                 return normalized in {"true", "1"}
         elif normalized.isascii() and normalized.isdecimal():
             return int(normalized)
-    raise ValueError(f"Invalid environment variable YASA_AGENT_{key.upper()}")
+    raise ValueError(f"Invalid environment variable YASASA_{key.upper()}")
 
 
 class Endpoint(BaseModel):
@@ -84,10 +84,10 @@ def _read_yaml(path: Path) -> dict[str, Any]:
 
 
 class Settings(BaseSettings):
-    """Use YASA_AGENT_<FIELD> for environment overrides and JSON for lists."""
+    """Use YASASA_<FIELD> for environment overrides and JSON for lists."""
 
     model_config = SettingsConfigDict(
-        env_prefix="YASA_AGENT_", extra="forbid", hide_input_in_errors=True
+        env_prefix="YASASA_", extra="forbid", hide_input_in_errors=True
     )
 
     yaml_path: Path | None = Field(default=None, exclude=True)

@@ -9,9 +9,9 @@ from pathlib import Path
 import httpx
 import yaml
 
-from yasa_agent.eval.baselines import run_benchmark_evaluation
-from yasa_agent.eval.config import load_experiment_config
-from yasa_agent.eval.dataset import load_benchmark_manifest
+from yasasa.eval.baselines import run_benchmark_evaluation
+from yasasa.eval.config import load_experiment_config
+from yasasa.eval.dataset import load_benchmark_manifest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 

@@ -1,6 +1,6 @@
-# YASA-Agent 系统架构与安全边界规范（V2.0）
+# yasasa 系统架构与安全边界规范（V2.0）
 
-> **历史范围说明**：本文档记录 Change 1（`mvp-static-audit-core`）至 Change 4（`multilang-jsts-and-python-hardening`）的阶段性实现现状，并保留 Change 5 目标架构规划快照。Change 6–8 之后的现行 CLI 用法、分运行输出目录、本地反馈/汇总与离线测试入口请以根 [README.md](../README.md) 为准。
+> **历史范围说明**：本文档记录 Change 1（`mvp-static-audit-core`）至 Change 4（`multilang-jsts-and-python-hardening`）的阶段性实现现状，并保留 Change 5 目标架构规划快照。Change 6–7 及 `report-outcomes-and-offline-workflow` 之后的现行 CLI 用法、分运行输出目录、本地反馈/汇总与离线测试入口请以根 [README.md](../README.md) 为准。
 
 ---
 

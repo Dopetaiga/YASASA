@@ -7,7 +7,7 @@
 ## Requirements
 
 ### Requirement: 通用有界多轮工具循环内核与内部轨迹解耦
-系统 MUST 在 `src/yasa_agent/agent/` 提供不可变运行时 `BoundedAgentLoop[T]`（`AGENT_LOOP_VERSION = "loop_v3"`）与 `AgentTraceStep`，支持 `max_steps >= 1`、`max_readonly_calls_per_turn`（`1..16`，默认 `8`）、`MAX_RAW_TOOL_CALLS_PER_TURN = 32`、`verifier_hook` 与 Persona 无关的可选 `final_step_prompt_hint`；调用 `readonly_handler` 时捕获 `BudgetExceededError` 收口并透传 `RedactionError`；尾步（非修复轮）注入或合并提示且严禁连续 `user -> user` 与只读执行。
+系统 MUST 在 `src/yasasa/agent/` 提供不可变运行时 `BoundedAgentLoop[T]`（`AGENT_LOOP_VERSION = "loop_v3"`）与 `AgentTraceStep`，支持 `max_steps >= 1`、`max_readonly_calls_per_turn`（`1..16`，默认 `8`）、`MAX_RAW_TOOL_CALLS_PER_TURN = 32`、`verifier_hook` 与 Persona 无关的可选 `final_step_prompt_hint`；调用 `readonly_handler` 时捕获 `BudgetExceededError` 收口并透传 `RedactionError`；尾步（非修复轮）注入或合并提示且严禁连续 `user -> user` 与只读执行。
 
 #### Scenario: 多轮只读取证后通过终止工具正常收敛
 - **WHEN** Persona 注册只读工具与终止工具（审计侧 `submit_verdict`、进化侧 `submit_patch_proposal` 或定位子循环 `submit_locations`），模型在前 2 步合法并行调用最多 8 个只读工具并在第 3 步提交通过 Schema 与 `verifier_hook` 校验的终止载荷

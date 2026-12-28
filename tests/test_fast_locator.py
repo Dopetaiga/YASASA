@@ -9,14 +9,14 @@ from typing import Any
 import httpx
 import pytest
 
-from yasa_agent.config import Endpoint, Settings
-from yasa_agent.gateway import CacheContext, TieredModelGateway
-from yasa_agent.models import NormalizedFinding, TraceHop
-from yasa_agent.pipeline.agent_critic import BoundedCriticAgent
-from yasa_agent.pipeline.verifier import EvidenceVerifier
-from yasa_agent.runner import create_staging_view
-from yasa_agent.security import RedactionError
-from yasa_agent.tools import FastCodeLocator, StagingFileSandbox, get_openai_tool_schemas
+from yasasa.config import Endpoint, Settings
+from yasasa.gateway import CacheContext, TieredModelGateway
+from yasasa.models import NormalizedFinding, TraceHop
+from yasasa.pipeline.agent_critic import BoundedCriticAgent
+from yasasa.pipeline.verifier import EvidenceVerifier
+from yasasa.runner import create_staging_view
+from yasasa.security import RedactionError
+from yasasa.tools import FastCodeLocator, StagingFileSandbox, get_openai_tool_schemas
 
 
 def _make_multifile_ts_repo(tmp_path: Path) -> Path:

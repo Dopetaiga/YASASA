@@ -5,11 +5,11 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from yasa_agent.languages import JAVASCRIPT_PROFILE
-from yasa_agent.models import NormalizedFinding, TraceHop
-from yasa_agent.runner.staging import create_staging_view
-from yasa_agent.slicer import AstContextSlicer
-from yasa_agent.tools import StagingFileSandbox, ToolDispatcher
+from yasasa.languages import JAVASCRIPT_PROFILE
+from yasasa.models import NormalizedFinding, TraceHop
+from yasasa.runner.staging import create_staging_view
+from yasasa.slicer import AstContextSlicer
+from yasasa.tools import StagingFileSandbox, ToolDispatcher
 
 
 def _seed_ts_repo(tmp_path: Path) -> Path:
@@ -186,8 +186,8 @@ def test_jsts_readonly_tools_resolve_esm_ts_imports_and_block_sensitive_files(
             assert "NeverRead" not in out_deny.observation_json
 
         # EvidenceVerifier verifies JS/TS citations and rejects unauthorized files
-        from yasa_agent.models import EvidenceCitation
-        from yasa_agent.pipeline.verifier import EvidenceVerifier
+        from yasasa.models import EvidenceCitation
+        from yasasa.pipeline.verifier import EvidenceVerifier
 
         verifier = EvidenceVerifier()
         ok_res = verifier.verify(

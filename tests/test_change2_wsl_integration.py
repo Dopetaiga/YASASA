@@ -12,10 +12,10 @@ import httpx
 import pytest
 import yaml
 
-from yasa_agent.cli import execute_evolve
-from yasa_agent.config import Settings
-from yasa_agent.eval.models import EvolutionRunReport
-from yasa_agent.runner.staging import compute_directory_fingerprint
+from yasasa.cli import execute_evolve
+from yasasa.config import Settings
+from yasasa.eval.models import EvolutionRunReport
+from yasasa.runner.staging import compute_directory_fingerprint
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 OFFLINE_MANIFEST = REPO_ROOT / "benchmarks" / "offline_mvp_pairs" / "manifest.yaml"

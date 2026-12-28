@@ -7,7 +7,7 @@
 将报告、线索、目标仓和输出分开放置。下面的示例以当前目录为共同父目录，要求 `review-001` 尚不存在。只有 `--report` 和 `--output` 必填。
 
 ```sh
-yasa-agent package-disclosure \
+yasasa package-disclosure \
   --report audit/<run_id>/audit_report.json \
   --eval-report eval/<run_id>/eval_report.json \
   --upstream-leads leads \

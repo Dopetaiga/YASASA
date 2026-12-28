@@ -6,12 +6,12 @@ from pathlib import Path
 
 import pytest
 
-from yasa_agent.runner import (
+from yasasa.runner import (
     MODEL_ACCESS_MAX_BYTES,
     compute_directory_fingerprint,
     create_staging_view,
 )
-from yasa_agent.tools import SandboxAccessError, StagingFileSandbox, safe_read_file_bytes
+from yasasa.tools import SandboxAccessError, StagingFileSandbox, safe_read_file_bytes
 
 
 def test_sandbox_enforces_whitelist_symlinks_traversal_binary_and_size(tmp_path: Path) -> None:

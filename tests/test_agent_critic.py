@@ -7,12 +7,12 @@ from pathlib import Path
 
 import httpx
 
-from yasa_agent.config import Endpoint, Settings
-from yasa_agent.gateway import CacheContext, TieredModelGateway
-from yasa_agent.models import NormalizedFinding, TraceHop, compute_finding_id
-from yasa_agent.pipeline import BoundedCriticAgent, EvidenceVerifier
-from yasa_agent.runner import create_staging_view
-from yasa_agent.tools import StagingFileSandbox
+from yasasa.config import Endpoint, Settings
+from yasasa.gateway import CacheContext, TieredModelGateway
+from yasasa.models import NormalizedFinding, TraceHop, compute_finding_id
+from yasasa.pipeline import BoundedCriticAgent, EvidenceVerifier
+from yasasa.runner import create_staging_view
+from yasasa.tools import StagingFileSandbox
 
 
 def _make_custom_sink_repo(tmp_path: Path) -> Path:
@@ -291,7 +291,7 @@ def test_check_verdict_substance_relaxed_boundaries_and_agent_stub_repair(
 ) -> None:
     import sqlite3
 
-    from yasa_agent.pipeline.verifier import VERIFIER_VERSION, check_verdict_substance
+    from yasasa.pipeline.verifier import VERIFIER_VERSION, check_verdict_substance
 
     assert VERIFIER_VERSION == "verifier_v2"
     # Hard placeholders rejected across all statuses

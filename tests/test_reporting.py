@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from yasa_agent.models import (
+from yasasa.models import (
     AuditReport,
     AuditReportV1,
     AuditReportV11,
@@ -13,7 +13,7 @@ from yasa_agent.models import (
     VerdictStatus,
     parse_audit_report_json,
 )
-from yasa_agent.report import (
+from yasasa.report import (
     RenderedReportPaths,
     ReportWriteError,
     render_html,

@@ -1,4 +1,4 @@
-"""Tests for yasa-agent eval/evolve CLI, exit codes 0/1/2/3/4/5, and zero-write dry_run."""
+"""Tests for yasasa eval/evolve CLI, exit codes 0/1/2/3/4/5, and zero-write dry_run."""
 
 from __future__ import annotations
 
@@ -12,8 +12,8 @@ import httpx
 import yaml
 from typer.testing import CliRunner
 
-from yasa_agent.cli import app, execute_eval, execute_evolve
-from yasa_agent.eval.models import EvalReport, EvolutionRunReport
+from yasasa.cli import app, execute_eval, execute_evolve
+from yasasa.eval.models import EvalReport, EvolutionRunReport
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CLI = CliRunner()

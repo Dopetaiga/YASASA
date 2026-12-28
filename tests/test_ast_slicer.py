@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from yasa_agent.models import NormalizedFinding, TraceHop, compute_finding_id
-from yasa_agent.slicer import AstContextSlicer
+from yasasa.models import NormalizedFinding, TraceHop, compute_finding_id
+from yasasa.slicer import AstContextSlicer
 
 
 def _make_finding(
