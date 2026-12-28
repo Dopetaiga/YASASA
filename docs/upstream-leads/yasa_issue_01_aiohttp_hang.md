@@ -1,6 +1,8 @@
 # YASA Upstream Bug Report Draft #1: `PythonAnalyzer` Hang on `dulwich/aiohttp/server.py::get_text_file`
 
-> **Status**: Redacted local draft for human review before manual submission to `antgroup/YASA-Engine`.
+> **FIXED in YASA v0.3.3 — DO NOT SUBMIT**
+>
+> `get_text_file` completed in 26–54 ms. Both runs exited with code 0.
 
 ## Summary
 
@@ -290,11 +292,10 @@ Wrapper `stage_timings_ms` for the same control run: `INIT: 196ms`, `SCAN: 16,52
 
 ---
 
-## Pre-Submission Human Checklist *(remove before posting publicly)*
+## Historical reproduction checklist
 
 - [x] `dulwich` commit SHA pinned: `4b0d4308e9af30b10566768080b08ec366a19e1c`.
 - [x] Verified `dulwich/aiohttp/` contains `__init__.py` and `server.py`, and that this 2-file minimal set reproduces the hang directly.
 - [x] Verified reproduction both with and without `YASA_EP_MEM_LIMIT_DELTA_MB=512`.
 - [x] Confirmed GNU `timeout` exit code **`124`**.
-- [ ] Check whether a newer `antgroup/YASA-Engine` release exists beyond `0.2.30-inner-dev (build 20260717, commit 68ee3cea)` and search existing GitHub Issues for duplicates.
-- [ ] Remove this checklist section and confirm no private paths, usernames, or tokens remain before posting.
+- [x] Confirmed the hang no longer reproduces with YASA v0.3.3.
