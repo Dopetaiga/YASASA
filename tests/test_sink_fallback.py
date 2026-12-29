@@ -142,15 +142,15 @@ def test_jsts_sink_fallback_aliases_templates_regex_exclusion_and_dedup_priority
             max_candidates=2,
         )
 
-    # secrets.ts, regex .exec, static template & Channel A line 11 excluded;
-    # packages/host/src/exec.ts:8 prioritized over scripts/ & openspec/, capped at 2
-    assert res.total_matched_before_cap == 3
+    # Under model_access_v3, ordinary `.ts` files including secrets.ts are accessible
+    # (content-redacted by redaction_v4). Regex .exec, static template & Channel A line 11
+    # remain excluded; packages/host/src/exec.ts:8 prioritized over scripts/ & openspec/.
+    assert res.total_matched_before_cap == 4
     assert res.truncated_by_cap is True
     assert len(res.findings) == 2
     assert res.findings[0].sink_file == "packages/host/src/exec.ts"
     assert res.findings[0].sink_line == 8
     assert res.findings[0].entrypoint_func == "runUser"
-    assert all("secrets.ts" not in f.sink_file for f in res.findings)
 
 
 def test_python_http_receiver_blacklist_preserves_pathlib_and_unconventional_http_client(

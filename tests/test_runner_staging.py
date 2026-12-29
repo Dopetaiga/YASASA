@@ -106,29 +106,107 @@ def test_skips_out_of_root_broken_and_cyclic_symlinks(tmp_path: Path) -> None:
 def test_model_accessible_whitelist_excludes_sensitive_hidden_dir_symlinks_and_oversized(
     tmp_path: Path,
 ) -> None:
-    from yasasa.runner import MODEL_ACCESS_MAX_BYTES, validate_output_dir
+    from yasasa.runner import ACCESS_POLICY_VERSION, MODEL_ACCESS_MAX_BYTES, validate_output_dir
+    from yasasa.runner.staging import DEFAULT_EXCLUDED_DIRS
+
+    assert ACCESS_POLICY_VERSION == "model_access_v3"
+    for kept_dir in ("scripts", "bin", "cli"):
+        assert kept_dir not in DEFAULT_EXCLUDED_DIRS
 
     repo = tmp_path / "repo"
     (repo / "app").mkdir(parents=True)
     (repo / "pkg_real").mkdir(parents=True)
     (repo / ".hidden").mkdir(parents=True)
+    (repo / ".github" / "workflows").mkdir(parents=True)
+    (repo / ".github" / "secrets").mkdir(parents=True)
 
+    # Allowed ordinary business source files (relying on redaction_v4 content redaction)
     (repo / "app" / "ok.py").write_text("x = 1\n", encoding="utf-8")
-    (repo / "pkg_real" / "mod.py").write_text("y = 2\n", encoding="utf-8")
-    (repo / "app" / "linked_pkg").symlink_to(repo / "pkg_real")
-    (repo / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    (repo / "app" / "token.py").write_text("TOKEN = 'abc'\n", encoding="utf-8")
+    (repo / "app" / "credentials.py").write_text("PW = 'xyz'\n", encoding="utf-8")
+    (repo / "app" / "secret_store.py").write_text("S = 'val'\n", encoding="utf-8")
+    (repo / "app" / "password_utils.py").write_text("def hash_pw(p): return p\n", encoding="utf-8")
     (repo / "app" / "secrets.py").write_text("TOKEN='abc'\n", encoding="utf-8")
+    (repo / "pkg_real" / "mod.py").write_text("y = 2\n", encoding="utf-8")
+
+    # Allowed read-only non-sensitive configs (including narrow .github/workflows exception)
+    (repo / "package.json").write_text('{"name":"demo"}\n', encoding="utf-8")
+    (repo / "tsconfig.json").write_text("{}\n", encoding="utf-8")
+    (repo / "pyproject.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
+    (repo / "setup.cfg").write_text("[metadata]\nname = demo\n", encoding="utf-8")
+    (repo / "next.config.mjs").write_text("export default {}\n", encoding="utf-8")
+    (repo / "vite.config.ts").write_text("export default {}\n", encoding="utf-8")
+    (repo / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+    (repo / ".github" / "workflows" / "ci.yml").write_text("name: CI\n", encoding="utf-8")
+    (repo / ".github" / "workflows" / "lint.yaml").write_text("name: Lint\n", encoding="utf-8")
+
+    # Blocked: symlinks, hidden paths, keys/certs/env, sensitive/prod/local configs, oversized
+    (repo / "app" / "linked_pkg").symlink_to(repo / "pkg_real")
+    (repo / ".github" / "workflows" / "link.yml").symlink_to(
+        repo / ".github" / "workflows" / "ci.yml"
+    )
+    (repo / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    (repo / ".env.local").write_text("SECRET=2\n", encoding="utf-8")
     (repo / "app" / "private.pem").write_text("-----BEGIN PRIVATE KEY-----\n", encoding="utf-8")
+    (repo / "app" / "server.key").write_text("keydata\n", encoding="utf-8")
+    (repo / "app" / "id_rsa").write_text("rsakey\n", encoding="utf-8")
+    (repo / "app" / "cert.p12").write_text("p12\n", encoding="utf-8")
+    (repo / ".npmrc").write_text("//reg/:_authToken=x\n", encoding="utf-8")
     (repo / ".hidden" / "sneaky.py").write_text("z = 3\n", encoding="utf-8")
+    (repo / ".github" / "secrets" / "ci.yml").write_text("name: Bad\n", encoding="utf-8")
+    (repo / ".github" / "workflows" / ".env.yml").write_text("A: 1\n", encoding="utf-8")
+    (repo / ".github" / "workflows" / "deploy-prod.yml").write_text(
+        "name: Prod\n", encoding="utf-8"
+    )
+    (repo / "docker-compose.prod.yml").write_text("services: {}\n", encoding="utf-8")
+    (repo / "docker-compose.local.yml").write_text("services: {}\n", encoding="utf-8")
+    (repo / "next.config.prod.js").write_text("module.exports = {}\n", encoding="utf-8")
+    (repo / "vite.config.local.ts").write_text("export default {}\n", encoding="utf-8")
     (repo / "app" / "huge.py").write_text("a" * (MODEL_ACCESS_MAX_BYTES + 10), encoding="utf-8")
 
+    expected_allowed = frozenset(
+        {
+            "app/ok.py",
+            "app/token.py",
+            "app/credentials.py",
+            "app/secret_store.py",
+            "app/password_utils.py",
+            "app/secrets.py",
+            "pkg_real/mod.py",
+            "package.json",
+            "tsconfig.json",
+            "pyproject.toml",
+            "setup.cfg",
+            "next.config.mjs",
+            "vite.config.ts",
+            "docker-compose.yml",
+            ".github/workflows/ci.yml",
+            ".github/workflows/lint.yaml",
+        }
+    )
+
     with create_staging_view(repo) as staging:
-        assert staging.model_accessible_files == frozenset({"app/ok.py", "pkg_real/mod.py"})
+        assert staging.model_accessible_files == expected_allowed
         assert staging.model_excluded_reasons["app/linked_pkg/mod.py"] == "symlink_origin"
+        assert staging.model_excluded_reasons[".github/workflows/link.yml"] == "symlink_origin"
         assert staging.model_excluded_reasons[".env"] == "hidden_path"
-        assert staging.model_excluded_reasons["app/secrets.py"] == "sensitive_filename"
+        assert staging.model_excluded_reasons[".env.local"] == "hidden_path"
         assert staging.model_excluded_reasons["app/private.pem"] == "sensitive_filename"
+        assert staging.model_excluded_reasons["app/server.key"] == "sensitive_filename"
+        assert staging.model_excluded_reasons["app/id_rsa"] == "sensitive_filename"
+        assert staging.model_excluded_reasons["app/cert.p12"] == "sensitive_filename"
+        assert staging.model_excluded_reasons[".npmrc"] == "hidden_path"
         assert staging.model_excluded_reasons[".hidden/sneaky.py"] == "hidden_path"
+        assert staging.model_excluded_reasons[".github/secrets/ci.yml"] == "hidden_path"
+        assert staging.model_excluded_reasons[".github/workflows/.env.yml"] == "hidden_path"
+        assert (
+            staging.model_excluded_reasons[".github/workflows/deploy-prod.yml"]
+            == "sensitive_filename"
+        )
+        assert staging.model_excluded_reasons["docker-compose.prod.yml"] == "sensitive_filename"
+        assert staging.model_excluded_reasons["docker-compose.local.yml"] == "sensitive_filename"
+        assert staging.model_excluded_reasons["next.config.prod.js"] == "sensitive_filename"
+        assert staging.model_excluded_reasons["vite.config.local.ts"] == "sensitive_filename"
         assert staging.model_excluded_reasons["app/huge.py"] == "exceeds_size_limit"
 
     link_out = tmp_path / "out_link"

@@ -31,19 +31,24 @@ from .sink_fallback import (
 )
 from .staging import (
     ACCESS_POLICY_VERSION,
+    CONFIG_SENSITIVE_BASENAME_PATTERNS,
     MODEL_ACCESS_MAX_BYTES,
+    SENSITIVE_BASENAME_PATTERNS,
     StagingView,
     compute_directory_fingerprint,
     create_staging_view,
     evaluate_model_access,
+    is_sensitive_basename,
     validate_output_dir,
 )
 
 __all__ = [
     "ACCESS_POLICY_VERSION",
+    "CONFIG_SENSITIVE_BASENAME_PATTERNS",
     "FALLBACK_CHECKER_ID",
     "FALLBACK_ENTRYPOINT_ATTR",
     "MODEL_ACCESS_MAX_BYTES",
+    "SENSITIVE_BASENAME_PATTERNS",
     "CommandBuilder",
     "FallbackScanResult",
     "RunResult",
@@ -58,6 +63,7 @@ __all__ = [
     "discover_source_shards",
     "evaluate_model_access",
     "evaluate_scan_outputs",
+    "is_sensitive_basename",
     "merge_dedup_findings",
     "normalize_sarif",
     "parse_parse_failures",

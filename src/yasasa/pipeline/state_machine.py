@@ -8,6 +8,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
@@ -73,6 +74,16 @@ from .verifier import VERIFIER_VERSION, EvidenceVerifier, check_verdict_substanc
 
 SCHEMA_VERSION: Literal["1.2-draft", "1.2"] = "1.2"
 EXCLUDED_SNIPPET_MARKER = "[EXCLUDED_BY_MODEL_ACCESS_POLICY]"
+
+
+@dataclass(frozen=True, slots=True)
+class VisibilityMetrics:
+    """In-memory Change 10a observability counters (leaves runtime_diagnostics 1.0 untouched)."""
+
+    staging_excluded_source_files: int = 0
+    tool_empty_result_counts: dict[str, int] = field(default_factory=dict)
+    redacted_lines_count: int = 0
+    redacted_files_count: int = 0
 
 
 def _mask_disallowed_hop_snippets(
@@ -164,6 +175,7 @@ class AuditPipeline:
         self.verifier = verifier or EvidenceVerifier(line_tolerance=2)
         self.last_overlay_json: str | None = None
         self.last_overlay_summary: RuleOverlaySummary | None = None
+        self.last_visibility_metrics = VisibilityMetrics()
 
     def _empty_telemetry(self, stage_timings: dict[str, int]) -> RunTelemetry:
         return RunTelemetry(
@@ -273,6 +285,7 @@ class AuditPipeline:
         stage_timings: dict[str, int] = {}
         self.last_overlay_json = None
         self.last_overlay_summary = RuleOverlaySummary(status="OFF")
+        self.last_visibility_metrics = VisibilityMetrics()
 
         # --- Stage 1: INIT ---
         t_init = time.monotonic_ns()
@@ -628,6 +641,13 @@ class AuditPipeline:
             t_critic_total = 0
             t_verify_total = 0
             verdicts: list[AuditVerdict] = []
+            empty_tool_counts: dict[str, int] = {}
+            redacted_files_seen: set[str] = set()
+            excluded_source_files = sum(
+                1
+                for rel in staging.model_excluded_reasons
+                if any(rel.lower().endswith(ext) for ext in profile.source_extensions)
+            )
             budget_exhausted = bool(gateway is not None and gateway.budget.budget_tripped)
             bundle_hash = (
                 scan_result.rule_manifest or effective_rule_bundle.manifest
@@ -776,6 +796,9 @@ class AuditPipeline:
                     )
                     t_critic_total += outcome.critic_ns
                     t_verify_total += outcome.verify_ns
+                    for tname, cnt in outcome.empty_result_counts.items():
+                        empty_tool_counts[tname] = empty_tool_counts.get(tname, 0) + cnt
+                    redacted_files_seen.update(outcome.redacted_files)
                     if outcome.budget_tripped:
                         budget_exhausted = True
                     verdicts.append(outcome.verdict)
@@ -852,6 +875,7 @@ class AuditPipeline:
                         root_dir=staging.staging_dir,
                         allowed_files=allowed_files,
                         require_non_empty=(cr_resp.data.status == "HIGH_CONFIDENCE"),
+                        redact_text=gateway.redact_text,
                     )
                     stub_failures = check_verdict_substance(
                         cr_resp.data.falsification_summary,
@@ -894,8 +918,8 @@ class AuditPipeline:
                         break
 
                     gateway.cache.exclude()
-                    # Track source-citation hallucination rejection independently of stub rejects
-                    if not ver_result.passed:
+                    # Track citation hallucination rejection separately from stub/hollow rejects
+                    if not ver_result.passed and ver_result.hallucination_rejected:
                         had_hallucination_rejection = True
                     all_failures = [*ver_result.failures, *stub_failures]
                     if attempt == 0:
@@ -974,6 +998,15 @@ class AuditPipeline:
             )
             stage_timings["REPORT"] = _elapsed_ms(t_rep)
             telemetry = telemetry.model_copy(update={"stage_timings_ms": stage_timings})
+            gw_redacted_lines, gw_redacted_files = (
+                gateway.redaction_stats() if gateway is not None else (0, 0)
+            )
+            self.last_visibility_metrics = VisibilityMetrics(
+                staging_excluded_source_files=excluded_source_files,
+                tool_empty_result_counts=empty_tool_counts,
+                redacted_lines_count=gw_redacted_lines,
+                redacted_files_count=max(gw_redacted_files, len(redacted_files_seen)),
+            )
 
             return AuditReport(
                 schema_version=SCHEMA_VERSION,

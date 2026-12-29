@@ -1,17 +1,18 @@
 """Stage 0 dedicated allowlisted project manifest reader.
 
-Does not modify StagingView.model_accessible_files or ACCESS_POLICY_VERSION.
+Reuses shared sensitive-filename helpers from yasasa.runner.staging to prevent drift.
 """
 
 from __future__ import annotations
 
-import fnmatch
 import json
 import os
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from ..runner.staging import is_sensitive_basename
 
 MAX_MANIFEST_FILE_BYTES = 65_536
 MAX_MANIFEST_SCAN_BYTES = 262_144
@@ -41,35 +42,13 @@ ALLOWED_MANIFEST_BASENAMES: frozenset[str] = frozenset(
     }
 )
 
-_SENSITIVE_BASENAME_PATTERNS: tuple[str, ...] = (
-    ".env",
-    ".env.*",
-    "*.pem",
-    "*.key",
-    "*.p12",
-    "*.pfx",
-    "*.jks",
-    "*.keystore",
-    "*secret*",
-    "*credential*",
-    "*passwd*",
-    "*password*",
-    "*token*",
-    ".netrc",
-    ".npmrc",
-    ".pypirc",
-    ".htpasswd",
-)
-
 
 def is_allowed_manifest_basename(name: str) -> bool:
     """Case-sensitive allowlist match for non-hidden, non-sensitive manifest filenames."""
     if not name or name.startswith(".") or "/" in name or "\\" in name or "\x00" in name:
         return False
-    lower = name.lower()
-    for pat in _SENSITIVE_BASENAME_PATTERNS:
-        if fnmatch.fnmatch(lower, pat):
-            return False
+    if is_sensitive_basename(name, include_config_patterns=True):
+        return False
     if name in ALLOWED_MANIFEST_BASENAMES:
         return True
     if name.startswith("requirements-") and name.endswith(".txt") and len(name) > 17:

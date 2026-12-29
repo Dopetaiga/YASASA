@@ -41,10 +41,12 @@ def test_sandbox_enforces_whitelist_symlinks_traversal_binary_and_size(tmp_path:
         assert "return 1" in text
         assert nbytes == len(text.encode("utf-8"))
 
-        # All sensitive / hidden / symlink-origin / oversized / traversal paths MUST be denied
+        # model_access_v3 allows ordinary .py business source files (relying on redaction_v4).
+        assert "app/secrets.py" in staging.model_accessible_files
+
+        # Key/cert, hidden, symlink-origin, oversized, and traversal paths MUST be denied
         for blocked in (
             ".env",
-            "app/secrets.py",
             "app/key.pem",
             ".hidden/app.py",
             "app/file_link.py",

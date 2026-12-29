@@ -483,6 +483,8 @@ class ToolDispatcher:
         self._redact = redact_text or (lambda text: text)
         self._deduplicate = deduplicate
         self._seen_calls: set[tuple[str, str]] = set()
+        self.empty_result_counts: dict[str, int] = {}
+        self.redacted_files: set[str] = set()
 
     @staticmethod
     def validate_turn_calls(raw_calls: Sequence[Mapping[str, Any]]) -> list[tuple[str, str, dict]]:
@@ -556,15 +558,26 @@ class ToolDispatcher:
         except SandboxAccessError:
             return None
 
-    def _encode(self, payload: dict[str, Any], reasons: list[str]) -> str:
-        def clean(value: Any) -> Any:
+    def _encode(
+        self, payload: dict[str, Any], reasons: list[str], *, source_file: str | None = None
+    ) -> str:
+        def clean(value: Any, active_file: str | None = None) -> Any:
             if isinstance(value, dict):
-                return {k: clean(v) if k != "status_code" else v for k, v in value.items()}
+                raw_fp = value.get("file_path")
+                next_file = raw_fp if isinstance(raw_fp, str) and raw_fp else active_file
+                return {
+                    k: clean(v, next_file) if k != "status_code" else v for k, v in value.items()
+                }
             if isinstance(value, list):
-                return [clean(item) for item in value]
-            return self._redact(value) if isinstance(value, str) else value
+                return [clean(item, active_file) for item in value]
+            if isinstance(value, str):
+                cleaned = self._redact(value)
+                if cleaned != value and active_file:
+                    self.redacted_files.add(active_file)
+                return cleaned
+            return value
 
-        payload = clean(payload)
+        payload = clean(payload, source_file)
         limit = min(MAX_TOOL_OUTPUT_CHARS, self.sandbox.max_output_chars)
         # Reserve no arbitrary envelope allowance. Measure the complete JSON after every change.
         remaining = limit
@@ -702,7 +715,9 @@ class ToolDispatcher:
         reasons.extend(payload.pop("_reasons", []))
         if truncated and not reasons:
             reasons.append("LINE_LIMIT" if tool_name == "read_file_lines" else "ITEM_LIMIT")
-        redacted_obs = self._encode(payload, reasons)
+        if item_count == 0 and status_code in {"OK", "TRUNCATED", "NOT_FOUND"}:
+            self.empty_result_counts[tool_name] = self.empty_result_counts.get(tool_name, 0) + 1
+        redacted_obs = self._encode(payload, reasons, source_file=safe_path)
         truncated = bool(reasons)
         if ok and truncated:
             status_code = "TRUNCATED"
@@ -831,6 +846,8 @@ class ToolDispatcher:
             if is_jsts_path(norm_path):
                 StagingFileSandbox.check_deadline(deadline)
                 return find_jsts_symbol_definitions(text, names)
+            if not norm_path.endswith(".py"):
+                return []
             tree = _parse_ast_safe(text, norm_path)
             if tree is None:
                 return []

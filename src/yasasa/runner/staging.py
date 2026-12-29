@@ -32,9 +32,10 @@ DEFAULT_EXCLUDED_DIRS: tuple[str, ...] = (
     "coverage",
 )
 MODEL_ACCESS_MAX_BYTES: int = 262_144
-ACCESS_POLICY_VERSION: str = "model_access_v2"
+ACCESS_POLICY_VERSION: str = "model_access_v3"
 
-_SENSITIVE_BASENAME_PATTERNS: tuple[str, ...] = (
+# Shared sensitive filename patterns (also imported by yasasa.recon.manifest to prevent drift).
+SENSITIVE_BASENAME_PATTERNS: tuple[str, ...] = (
     ".env",
     ".env.*",
     "*.pem",
@@ -47,16 +48,65 @@ _SENSITIVE_BASENAME_PATTERNS: tuple[str, ...] = (
     "id_ed25519*",
     "id_ecdsa*",
     "id_dsa*",
-    "*secret*",
-    "*credential*",
-    "*passwd*",
-    "*password*",
-    "*token*",
     ".netrc",
     ".npmrc",
     ".pypirc",
     ".htpasswd",
 )
+
+# Additional patterns rejected for config allowlist files and Stage 0 dependency manifests
+# (ordinary .py/.js/.ts business source files like token.py or credentials.py rely on redaction_v4).
+CONFIG_SENSITIVE_BASENAME_PATTERNS: tuple[str, ...] = (
+    "*secret*",
+    "*credential*",
+    "*passwd*",
+    "*password*",
+    "*token*",
+    "*prod*",
+    "*local*",
+)
+
+_ALLOWED_CONFIG_EXACT_BASENAMES: frozenset[str] = frozenset(
+    {
+        "package.json",
+        "tsconfig.json",
+        "pyproject.toml",
+        "setup.cfg",
+    }
+)
+_ALLOWED_CONFIG_GLOB_PATTERNS: tuple[str, ...] = (
+    "next.config.*",
+    "vite.config.*",
+    "docker-compose*.yml",
+)
+
+
+def is_sensitive_basename(name: str, *, include_config_patterns: bool = False) -> bool:
+    """Return True if basename matches sensitive key/cert/env (and optionally config) patterns."""
+    lower = name.lower()
+    patterns = (
+        (*SENSITIVE_BASENAME_PATTERNS, *CONFIG_SENSITIVE_BASENAME_PATTERNS)
+        if include_config_patterns
+        else SENSITIVE_BASENAME_PATTERNS
+    )
+    return any(fnmatch.fnmatch(lower, pat) for pat in patterns)
+
+
+def _is_github_workflow_path(parts: Sequence[str], lower_name: str) -> bool:
+    """Narrow exception for non-hidden .github/workflows/*.{yml,yaml} files only."""
+    return (
+        len(parts) == 3
+        and parts[0] == ".github"
+        and parts[1] == "workflows"
+        and not parts[2].startswith(".")
+        and lower_name.endswith((".yml", ".yaml"))
+    )
+
+
+def _matches_config_allowlist(lower_name: str) -> bool:
+    if lower_name in _ALLOWED_CONFIG_EXACT_BASENAMES:
+        return True
+    return any(fnmatch.fnmatch(lower_name, pat) for pat in _ALLOWED_CONFIG_GLOB_PATTERNS)
 
 
 def evaluate_model_access(
@@ -72,13 +122,18 @@ def evaluate_model_access(
     parts = [p for p in rel_posix.split("/") if p]
     if not parts:
         return "invalid_path"
-    if any(part.startswith(".") for part in parts):
-        return "hidden_path"
     lower_name = parts[-1].lower()
-    for pat in _SENSITIVE_BASENAME_PATTERNS:
-        if fnmatch.fnmatch(lower_name, pat):
+    # Evaluate narrow .github/workflows/*.{yml,yaml} exception BEFORE hidden_path check.
+    is_gh_workflow = _is_github_workflow_path(parts, lower_name)
+    if not is_gh_workflow and any(part.startswith(".") for part in parts):
+        return "hidden_path"
+    if is_sensitive_basename(lower_name):
+        return "sensitive_filename"
+    is_config_candidate = is_gh_workflow or _matches_config_allowlist(lower_name)
+    if is_config_candidate:
+        if is_sensitive_basename(lower_name, include_config_patterns=True):
             return "sensitive_filename"
-    if not any(lower_name.endswith(ext) for ext in allowed_extensions):
+    elif not any(lower_name.endswith(ext) for ext in allowed_extensions):
         return (
             "non_python_file"
             if allowed_extensions == PYTHON_PROFILE.source_extensions

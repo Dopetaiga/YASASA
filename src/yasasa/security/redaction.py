@@ -11,8 +11,25 @@ from urllib.parse import parse_qsl, unquote, urlsplit
 if TYPE_CHECKING:
     from ..config import Endpoint
 
-REDACTION_POLICY_VERSION = "redaction_v3"
+REDACTION_POLICY_VERSION = "redaction_v4"
 REDACTED_TOKEN = "[REDACTED]"
+
+# Exact lowercase key-name exemptions ONLY (never substring/prefix/suffix matched,
+# never includes key_id / access_key_id / aws_access_key_id, and never bypasses
+# extra_secrets or _KNOWN_TOKEN_PREFIX).
+EXEMPT_KEY_NAMES: frozenset[str] = frozenset(
+    {
+        "primary_key",
+        "foreign_key",
+        "cache_key",
+        "sort_key",
+        "public_key",
+        "max_tokens",
+        "token_count",
+        "token_type",
+        "access_token_ttl",
+    }
+)
 
 
 class RedactionError(RuntimeError):
@@ -48,9 +65,69 @@ _KNOWN_TOKEN_PREFIX = re.compile(
     re.IGNORECASE,
 )
 
+_SECRET_KEY_NAME = (
+    r"(?:[A-Za-z0-9_]*_(?:secret|password|passwd|token|key|key_id)"
+    r"|password|passwd|secret|token|db_pass|key_id)"
+)
+
+_SECRET_VALUE = (
+    r"""(?:os\.environ\.get\([^)\r\n]*\)"""
+    r"""|os\.environ\[[^\]\r\n]*\]"""
+    r"""|(?:os\.)?getenv\([^)\r\n]*\)"""
+    r"""|\$\{[^}\r\n]+\}"""
+    r"""|\[REDACTED\][^\s,;#}\]]*"""
+    r"""|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'"""
+    r"""|[^\s,;#}\[\]()]+)"""
+)
+
+# Matches quoted and unquoted YAML/TOML/code assignments for secret-bearing key names.
+# Guards against ==, !=, <=, >=, =>, ::, and multiline block headers (e.g., `if secret:\n`).
 _SECRET_LITERAL_ASSIGN = re.compile(
-    r"""(?i)(\b(?:password|passwd|secret_key|secret|client_secret|access_token|refresh_token|private_key|db_pass)\b\s*[:=]\s*)"""
-    r"""(?P<value>"[^"\r\n]+"|'[^'\r\n]+')"""
+    rf"""(?<![A-Za-z0-9_])(?P<prefix>(?P<quote_k>["']?)"""
+    rf"""(?P<key>{_SECRET_KEY_NAME})(?P=quote_k)[ \t]*"""
+    r"""(?:(?<!:):(?!:)|(?<![!<>=])=(?!=))[ \t]*)"""
+    rf"""(?P<value>{_SECRET_VALUE})""",
+    re.IGNORECASE,
+)
+
+_BARE_NON_SECRET_LITERAL_RE = re.compile(
+    r"^(?:true|false|null|none|nil|-?\d+(?:\.\d+)?)$",
+    re.IGNORECASE,
+)
+_TYPE_ANNOTATION_NAMES: frozenset[str] = frozenset(
+    {
+        "str",
+        "bytes",
+        "int",
+        "float",
+        "bool",
+        "dict",
+        "list",
+        "set",
+        "tuple",
+        "object",
+        "any",
+        "unknown",
+        "string",
+        "number",
+        "boolean",
+        "void",
+        "never",
+        "undefined",
+    }
+)
+_INTERPOLATION_ONLY_RE = re.compile(r"^\$\{[^}\r\n]+\}$")
+_ENV_REFERENCE_RE = re.compile(
+    r"^(?:"
+    r"os\.environ(?:\[|\.|(?:\s|$))"
+    r"|os\.getenv\s*\("
+    r"|getenv\s*\("
+    r"|process\.env\."
+    r"|import\.meta\.env\."
+    r"|\$\{[^}\r\n]+\}$"
+    r"|\$[A-Za-z_][A-Za-z0-9_]*$"
+    r")",
+    re.IGNORECASE,
 )
 
 _CREDENTIAL_DETECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -58,9 +135,51 @@ _CREDENTIAL_DETECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
     _PEM_HEADER,
     _ASSIGNMENT,
     _KNOWN_TOKEN_PREFIX,
-    _SECRET_LITERAL_ASSIGN,
     _AUTH,
 )
+
+
+def _should_redact_secret_assignment(key: str, raw_value: str, *, followed_by: str = "") -> bool:
+    """Return True iff a secret-key assignment holds an unredacted literal secret value."""
+    normalized_key = key.strip("'\"").lower()
+    if normalized_key in EXEMPT_KEY_NAMES:
+        return False
+
+    quoted = len(raw_value) >= 2 and raw_value[0] == raw_value[-1] and raw_value[0] in {"'", '"'}
+    inner = raw_value[1:-1] if quoted else raw_value
+    if not inner or inner == REDACTED_TOKEN:
+        return False
+    if _INTERPOLATION_ONLY_RE.match(inner):
+        return False
+    if not quoted:
+        if _BARE_NON_SECRET_LITERAL_RE.match(inner) or _ENV_REFERENCE_RE.match(inner):
+            return False
+        if inner.lower() in _TYPE_ANNOTATION_NAMES:
+            return False
+        # Skip function-call expressions like `token = _active.set(...)` and f-strings `f"..."`.
+        if followed_by == "(" or inner.startswith(('f"', "f'", 'r"', "r'", 'b"', "b'")):
+            return False
+        if raw_value == "f" and followed_by in {'"', "'"}:
+            return False
+    return True
+
+
+def _match_followed_by(match: re.Match[str]) -> str:
+    end = match.end()
+    return match.string[end] if end < len(match.string) else ""
+
+
+def _redact_secret_assign_match(match: re.Match[str]) -> str:
+    """Callback shared with contains_unredacted_credential semantics for _SECRET_LITERAL_ASSIGN."""
+    key = match.group("key")
+    raw_value = match.group("value")
+    if not _should_redact_secret_assignment(key, raw_value, followed_by=_match_followed_by(match)):
+        return match.group(0)
+    prefix = match.group("prefix")
+    if len(raw_value) >= 2 and raw_value[0] == raw_value[-1] and raw_value[0] in {"'", '"'}:
+        quote = raw_value[0]
+        return f"{prefix}{quote}{REDACTED_TOKEN}{quote}"
+    return f"{prefix}{REDACTED_TOKEN}"
 
 
 def extract_endpoint_secrets(
@@ -102,24 +221,34 @@ def extract_endpoint_secrets(
 
 def contains_credential_pattern(text: str) -> bool:
     """Return True if text contains any credential/secret pattern (used to reject patches)."""
-    return any(pattern.search(text) is not None for pattern in _CREDENTIAL_DETECTION_PATTERNS)
+    if any(pattern.search(text) is not None for pattern in _CREDENTIAL_DETECTION_PATTERNS):
+        return True
+    return any(
+        _should_redact_secret_assignment(
+            match.group("key"), match.group("value"), followed_by=_match_followed_by(match)
+        )
+        for match in _SECRET_LITERAL_ASSIGN.finditer(text)
+    )
 
 
 def contains_unredacted_credential(text: str, extra_secrets: Sequence[str] = ()) -> bool:
-    """Recheck redacted output without treating bare header names as credentials."""
+    """Recheck redacted output without treating bare header names or exempt keys as secrets."""
     if any(secret and secret in text for secret in extra_secrets):
         return True
     if any(pattern.search(text) for pattern in (_PEM_HEADER, _KNOWN_TOKEN_PREFIX, _BEARER)):
         return True
-    for pattern in (_ASSIGNMENT, _SECRET_LITERAL_ASSIGN):
-        for match in pattern.finditer(text):
-            value = match["value"]
-            if value.startswith(("'", '"')):
-                value = value[1:-1]
-                if pattern is _ASSIGNMENT:
-                    value = re.sub(r"^(?:bearer|basic|token)\s+", "", value, flags=re.I)
-            if value and value != REDACTED_TOKEN:
-                return True
+    for match in _ASSIGNMENT.finditer(text):
+        value = match["value"]
+        if value.startswith(("'", '"')):
+            value = value[1:-1]
+            value = re.sub(r"^(?:bearer|basic|token)\s+", "", value, flags=re.I)
+        if value and value != REDACTED_TOKEN:
+            return True
+    for match in _SECRET_LITERAL_ASSIGN.finditer(text):
+        if _should_redact_secret_assignment(
+            match.group("key"), match.group("value"), followed_by=_match_followed_by(match)
+        ):
+            return True
     return False
 
 
@@ -134,8 +263,22 @@ class Redactor:
             r"(?<!\w)(?:" + "|".join(map(re.escape, sorted(self._fields))) + r")(?=\s*[:=])",
             re.IGNORECASE,
         )
+        self._redacted_lines_count = 0
+        self._redacted_files: set[str] = set()
 
-    def text(self, value: str) -> str:
+    @property
+    def redacted_lines_count(self) -> int:
+        return self._redacted_lines_count
+
+    @property
+    def redacted_files_count(self) -> int:
+        return len(self._redacted_files)
+
+    def stats(self) -> tuple[int, int]:
+        """Return (redacted_lines_count, redacted_files_count)."""
+        return self._redacted_lines_count, len(self._redacted_files)
+
+    def text(self, value: str, *, file_path: str | None = None) -> str:
         try:
             out = value
             # Configured endpoint credentials & explicit extra_secrets: global replacement
@@ -146,9 +289,18 @@ class Redactor:
             out = _PEM_HEADER.sub(REDACTED_TOKEN, out)
             out = _ASSIGNMENT.sub(REDACTED_TOKEN, out)
             out = _KNOWN_TOKEN_PREFIX.sub(REDACTED_TOKEN, out)
-            out = _SECRET_LITERAL_ASSIGN.sub(rf"\1'{REDACTED_TOKEN}'", out)
+            out = _SECRET_LITERAL_ASSIGN.sub(_redact_secret_assign_match, out)
             out = _AUTH.sub(REDACTED_TOKEN, out)
             out = self._labels.sub(REDACTED_TOKEN, out)
+            if out != value:
+                orig_lines = value.splitlines()
+                new_lines = out.splitlines()
+                diff = sum(1 for a, b in zip(orig_lines, new_lines, strict=False) if a != b) + abs(
+                    len(orig_lines) - len(new_lines)
+                )
+                self._redacted_lines_count += max(1, diff)
+                if file_path is not None:
+                    self._redacted_files.add(file_path)
             return out
         except RedactionError:
             raise
