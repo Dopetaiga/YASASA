@@ -9,7 +9,7 @@
 `YASA-Agent` 是一个面向授权开源 **Python / JS / TS** 仓库的**防御性静态代码安全审计与受控规则进化系统**。所有模块遵循三条不可妥协的工程原则：
 
 1. **不可变内核 + 版本化可变资产（Immutable Core + Mutable Artifacts）**
-   - `src/yasa_agent/` 属于**不可变内核**，负责隔离执行、沙箱裁决、硬验真、预算熔断与门禁决策；任何运行时策略或离线 RSI 循环**绝不自修改**内核源码（严禁 Level 3 自修改）。
+   - `src/yasasa/` 属于**不可变内核**，负责隔离执行、沙箱裁决、硬验真、预算熔断与门禁决策；任何运行时策略或离线 RSI 循环**绝不自修改**内核源码（严禁 Level 3 自修改）。
    - `artifacts/rules/`（YASA 规则 JSON）与 `artifacts/playbooks/`（审校/反证模板 Markdown）是**唯一允许受控进化**的可变资产层，由 Git 与 SHA-256 哈希链全程追踪。
 2. **手写确定性状态机 + 标准 HTTP 协议（零黑盒重框架）**
    - 编排与 Agent 循环完全手写为可追踪、可单测的 Python 状态机 + Pydantic v2 强类型契约，确保作者可**脱离 AI 独立讲解、调试和重新实现**。
@@ -129,14 +129,15 @@ flowchart TB
 
 ### 2.2 模块单向依赖约束（Architecture Guardrails）
 
-后续开发（包括 Change 5+）必须遵守以下依赖方向，避免循环依赖与权限边界穿透：
+后续演进必须遵守以下依赖方向，避免循环依赖与权限边界穿透：
 
 - **只允许自上而下依赖**：`Layer 5 → Layer 4 → Layer 3 / Layer 2 → Layer 1`。
 - **禁止跨层反向依赖**：
   - `models/`、`languages.py`、`jsts_lexer.py`、`config.py` **禁止**导入 `pipeline/`、`runner/`、`tools/`、`gateway/`、`eval/`、`rsi/`。
+  - `recon/schemas.py` 保持纯叶模块（仅依赖标准库、`pydantic`、`yasasa.security`），确保报告读取路径不牵入执行层依赖。
   - `tools/sandbox.py` 只依赖标准库与 `runner/staging.py` 的清单约定，**禁止**导入 `pipeline/` 或 `gateway/`。
   - `runner/` **禁止**导入 `gateway/`、`pipeline/`、`eval/`、`rsi/`（确保 0-Token 确定性引擎可完全脱离 LLM 独立测试）。
-  - `rsi/attribution.py` 与 `rsi/patcher.py` **物理禁止**接收 Holdout 样本对象（通过 `assert_train_cases_only()` 整批强校验，违规即抛 `HoldoutLeakageError`）。
+  - `rsi/attribution.py` 与 `rsi/patcher.py` / `rsi/agent_patcher.py` **物理禁止**接收 Holdout 样本对象（通过 `assert_train_cases_only()` 整批强校验，违规即抛 `HoldoutLeakageError`）。
 
 ---
 
@@ -148,12 +149,10 @@ flowchart TB
 
 | 防御层级 | 核心实现位置 | 硬性安全不变量 | 防御的威胁 |
 | --- | --- | --- | --- |
-| **L1：隔离副本与语言感知白名单** (`model_access_v2`) | [staging.py](../src/yasa_agent/runner/staging.py)、[languages.py](../src/yasa_agent/languages.py) | 目标原仓全程只读（前后目录指纹必须一致）。在系统 `/tmp` 构建物理拷贝，默认排除 `tests/`、`.git/`、`node_modules/`、`dist/` 等；独立计算 `model_accessible_files`，**仅允许当前语言受控源码后缀**（Python 仅 `.py`；JS/TS 仅 `.js/.ts/.jsx/.tsx/.mjs/.cjs`），显式拒绝隐藏文件/目录、敏感文件名（`.env`、`*secret*`、`*credential*`、`*key*`、`*.pem` 等）、软/硬链接来源与超过 `256 KiB` 的文件。切片器、只读工具、验真器统一受此清单裁决，非白名单 `hop.snippet` 自动遮罩。 | 提示词注入诱导模型读 `.env` / `secrets.ts` / 仓内软链；目标仓被污染 |
-| **L2：文件描述符只读沙箱与资源上限** (`tools_v2`) | [sandbox.py](../src/yasa_agent/tools/sandbox.py)、[code_tools.py](../src/yasa_agent/tools/code_tools.py) | 固定 Staging 根目录 `dir_fd`，逐路径组件 `O_NOFOLLOW` 打开并 `fstat` 校验普通文件与字节上限（消除 TOCTOU 竞态）；限制单次读行 `<= 120`、累计扫描字节/文件数、AST 节点/深度、单轮工具调用 `<= 3`、超时时间与输出长度；符号查询仅做静态语法/词法解析，**严禁** `importlib` / `eval` / 动态执行目标仓代码。 | 路径穿越、符号链接替换、恶意大文件 DoS、代码执行逃逸 |
-| **L3：统一出站、传输与持久化脱敏** (`redaction_v2`) | [redaction.py](../src/yasa_agent/gateway/redaction.py)、[client.py](../src/yasa_agent/gateway/client.py)、[_sanitize.py](../src/yasa_agent/report/_sanitize.py)、[reporting.py](../src/yasa_agent/eval/reporting.py) | 初始切片、工具参数、工具观察、历史消息、模型输出、SQLite 缓存、日志、终端摘要与所有报告/草稿均须先过 Fail-Closed `Redactor`（任一脱敏异常即中止出站/落盘）；`--offline` 在共享网关传输层硬禁任何 HTTP 发送；非环回外部端点默认禁止发送源码（须显式 `allow_external_source_transfer: true`），本机 Magpie（`127.0.0.1`）默认受控放行；`Endpoint` 仅接受强类型 `reasoning_effort` 白名单，禁止任意 `extra_body`；Trace 默认只存脱敏元数据/行号/状态码，不保存未脱敏源码正文。 | 源码内硬编码密钥/私钥/Token 外泄、配置 API Key 泄漏、离线模式偷偷发包 |
-| **L4：子进程与磁盘写入边界** | [executor.py](../src/yasa_agent/runner/executor.py)、[gatekeeper.py](../src/yasa_agent/rsi/gatekeeper.py)、[report/__init__.py](../src/yasa_agent/report/__init__.py)、[_advisory.py](../src/yasa_agent/report/_advisory.py) | `yasa` 子进程仅传最小环境变量白名单（绝不透传模型 API Key），运行于独立临时 `cwd`（防止 `logs/` 污染工作区），并挂独立进程组 + `YASA_EP_MEM_LIMIT_DELTA_MB` + Linux `PR_SET_PDEATHSIG(SIGKILL)`（父进程被硬杀时内核立刻回收子进程）；拒绝向目标仓内部写报告或缓存；草稿文件仅在 `--emit-advisories` 显式开启、验真通过且无历史幻觉拒绝时按严格校验的安全文件名写入；RSI 提交仅在 `/tmp` 副本通过门禁后以单写者快照复检 + 同目录暂存 `os.replace` + 读回 SHA-256 校验落盘，恢复失败直接进入中止状态。 | 孤儿进程耗尽内存、目标仓误写、并发脏写、未验证草稿误发社区 |
-
-> **当前已识别的安全工程债（纳入 Change 5 收敛）**：目前脱敏逻辑以 `gateway/redaction.py` 为底座，但在 `report/_sanitize.py` 与 `eval/reporting.py` 中仍有各自封装的补充正则与对象递归逻辑。Change 5 将把三处统一收敛至单一权威模块 `src/yasa_agent/security/redaction.py`，避免未来新增语言或报告格式时出现脱敏口径漂移。
+| **L1：隔离副本与语言感知白名单** (`model_access_v2`) | [staging.py](../src/yasasa/runner/staging.py)、[languages.py](../src/yasasa/languages.py) | 目标原仓全程只读（前后目录指纹必须一致）。在系统 `/tmp` 构建物理拷贝，默认排除 `tests/`、`.git/`、`node_modules/`、`dist/` 等；独立计算 `model_accessible_files`，**仅允许当前语言受控源码后缀**（Python 仅 `.py`；JS/TS 仅 `.js/.ts/.jsx/.tsx/.mjs/.cjs`），显式拒绝隐藏文件/目录、敏感文件名（`.env`、`*secret*`、`*credential*`、`*key*`、`*.pem` 等）、软/硬链接来源与超过 `256 KiB` 的文件。切片器、只读工具、验真器统一受此清单裁决，非白名单 `hop.snippet` 自动遮罩。 | 提示词注入诱导模型读 `.env` / `secrets.ts` / 仓内软链；目标仓被污染 |
+| **L2：文件描述符只读沙箱与资源上限** (`tools_v3`) | [sandbox.py](../src/yasasa/tools/sandbox.py)、[code_tools.py](../src/yasasa/tools/code_tools.py) | 固定 Staging 根目录 `dir_fd`，逐路径组件 `O_NOFOLLOW` 打开并 `fstat` 校验普通文件与字节上限（消除 TOCTOU 竞态）；限制单次读行 `<= 120`、累计扫描字节/文件数、AST 节点/深度、单轮只读工具调用 `<= 8`（默认 `8`，可配 `1..16`；单轮原始调用硬上限 `32`）、超时时间与输出长度；符号查询仅做静态语法/词法解析，**严禁** `importlib` / `eval` / 动态执行目标仓代码。 | 路径穿越、符号链接替换、恶意大文件 DoS、代码执行逃逸 |
+| **L3：统一出站、传输与持久化脱敏** (`redaction_v3`) | [redaction.py](../src/yasasa/security/redaction.py)、[client.py](../src/yasasa/gateway/client.py)、[_sanitize.py](../src/yasasa/report/_sanitize.py)、[reporting.py](../src/yasasa/eval/reporting.py) | 脱敏逻辑已统一收敛至单一权威模块 `src/yasasa/security/redaction.py`（`redaction_v3`）。初始切片、工具参数、工具观察、历史消息、模型输出、SQLite 缓存、日志、终端摘要与所有报告/草稿/`rule_overlay.json`/`runtime_diagnostics.json` 均须先过 Fail-Closed `Redactor`（`RedactionError` 立即穿透中止，绝不吞并或落盘）；`--offline` 在共享网关传输层硬禁任何 HTTP 发送；非环回外部端点默认禁止发送源码（须显式 `allow_external_source_transfer: true`），本机 Magpie（`127.0.0.1`）默认受控放行；`Endpoint` 仅接受强类型 `reasoning_effort` 白名单，禁止任意 `extra_body`；Trace 默认只存脱敏元数据/行号/状态码，不保存未脱敏源码正文。 | 源码内硬编码密钥/私钥/Token 外泄、配置 API Key 泄漏、离线模式偷偷发包 |
+| **L4：子进程与磁盘写入边界** | [executor.py](../src/yasasa/runner/executor.py)、[gatekeeper.py](../src/yasasa/rsi/gatekeeper.py)、[report/__init__.py](../src/yasasa/report/__init__.py)、[_advisory.py](../src/yasasa/report/_advisory.py) | `yasa` 子进程仅传最小环境变量白名单（绝不透传模型 API Key），运行于独立临时 `cwd`（防止 `logs/` 污染工作区），并挂独立进程组 + `YASA_EP_MEM_LIMIT_DELTA_MB` + Linux `PR_SET_PDEATHSIG(SIGKILL)`（父进程被硬杀时内核立刻回收子进程）；拒绝向目标仓内部写报告或缓存；草稿文件仅在 `--emit-advisories` 显式开启、验真通过且无历史幻觉拒绝时按严格校验的安全文件名写入；RSI 提交仅在 `/tmp` 副本通过门禁后以单写者快照复检 + 同目录暂存 `os.replace` + 读回 SHA-256 校验落盘，恢复失败直接进入中止状态。 | 孤儿进程耗尽内存、目标仓误写、并发脏写、未验证草稿误发社区 |
 
 ---
 
@@ -218,15 +217,16 @@ flowchart TB
 
 ---
 
-## 5. 核心执行流 B：离线受控 RSI 进化闭环（`yasa-agent eval` / `evolve`）
+## 5. 核心执行流 B：离线受控 RSI 进化闭环（`yasasa eval` / `evolve`）
 
-入口：[baselines.py](../src/yasa_agent/eval/baselines.py)、[engine.py](../src/yasa_agent/rsi/engine.py)
+入口：[baselines.py](../src/yasasa/eval/baselines.py)、[engine.py](../src/yasasa/rsi/engine.py)
 
 ```text
 历史 CVE 成对数据集 (manifest.yaml: 每条 = pre-patch + post-patch，严格锁定 Train / Holdout)
   │
-  ├── [eval 四基线评测]
-  │     pure_yasa_default | single_pass_llm (含确定性本地核验) | yasa_agent_round_0 | yasa_agent_round_n
+  ├── [eval 多基线评测]
+  │     pure_yasa_default | single_pass_llm | yasa_agent_round_0 | yasa_agent_round_n |
+  │     yasa_single_shot | yasa_agent_locator
   │     共享同一 TieredModelGateway 与只读观察者 RunBudgetLedger
   │     产出 eval_runs/<run_id>/eval_report.{json,md,html} (含模板内联 SVG 分组柱状图)
   │
@@ -237,9 +237,8 @@ flowchart TB
                assert_train_cases_only() 严防 Holdout 泄漏
                4 类互斥归因: YASA_ENGINE_GAP (沉淀 yasa_engine_leads.md)
                              MISSING_SOURCE_SINK | MISSING_SANITIZER | PLAYBOOK_MISJUDGMENT
-          2. 候选补丁提议 (rsi/patcher.py)
-               * Change 2–4 现状: 确定性单文件模板拼接 (仅支持固定 args:[0] / 固定话术)
-               * Change 5 升级目标: 接入统一 BoundedAgentLoop 的 Evolution Bounded Agent (见第 6 节)
+          2. 候选补丁提议 (rsi/agent_patcher.py 默认 / rsi/patcher.py 确定性模板)
+               默认通过统一 BoundedAgentLoop (loop_v3) 驱动的 Evolution Bounded Agent 提议补丁
           3. 隔离 /tmp 副本预检 + 双组回归 (rsi/gatekeeper.py)
                物理拷贝 rules/ & playbooks/ 到 /tmp 独立目录 -> 仅在副本打补丁、做格式与防御性预检 ->
                重跑 Train + Holdout (原 artifacts/ 在 --dry-run 或被拒轮次全程零写入，inode/mtime 不变)
@@ -253,98 +252,101 @@ flowchart TB
 
 ---
 
-## 6. 目标演进架构（Change 5 蓝图）
+## 6. 核心运行时与双通道机制（现行实现）
 
-基于 Change 1–4 在真实仓库（`AgentHerd`、`dulwich`）与离线 RSI 实测中暴露的核心瓶颈，Change 5 锁定四项结构性升级——**保持不可变内核与全部安全红线不变**，把系统从“单通道审计 Agent + 模板式 RSI”升级为**对称双 Agent + 双通道发现架构**：
+系统在保持不可变内核与全部安全红线的前提下，统一复用 **`BoundedAgentLoop`（`loop_v3`）**、**确定性双通道候选发现**与**单一权威脱敏模块 `redaction_v3`**：
 
-### 6.1 统一不可变 `BoundedAgentLoop` 运行时
+### 6.1 统一不可变 `BoundedAgentLoop` 运行时（`loop_v3`）
 
-当前 `agent_critic.py` 将“多轮工具调用协议、预算检查、脱敏、步数上限、结构化修复重审、Trace 采集”与 Critic 业务逻辑耦合在一起。Change 5 将其抽离为**唯一、零特权的通用有界 Agent 内核** `src/yasa_agent/agent/loop.py`：
+`src/yasasa/agent/loop.py` 是**唯一、零特权的通用有界 Agent 内核**，被 Stage 0 `RECON`、审计 `CRITIC`、分层 `FastCodeLocator` 与进化 `Evolution Agent` 共同复用：
 
 ```text
-                +----------------------------------------------------------+
-                |  Immutable BoundedAgentLoop (src/yasa_agent/agent/)      |
-                |  - 统一标准 OpenAI tools / tool_calls 循环 (1..max_steps) |
-                |  - 统一协议校验 (<=3 calls/turn, 唯一ID, 禁混用终止工具)   |
-                |  - 统一 BudgetTracker 原子预算 & Fail-Closed 出站脱敏      |
-                |  - 统一确定性 Verifier Hook (不通过至多 1 次结构化修复)    |
-                |  - 统一脱敏 AgentTrace 账本输出                           |
-                +----------------------------------------------------------+
-                             ▲                                ▲
-                             |                                |
-           +-----------------+--------------+   +-------------+-------------------+
-           | Persona 1: Audit Critic Agent  |   | Persona 2: Evolution RSI Agent  |
-           | - 初始输入: 正向切片 / 反向Sink |   | - 初始输入: Train-Only 失败摘要 |
-           | - 只读工具: StagingFileSandbox  |   | - 只读工具: Train 源码/Diff +   |
-           |   (4 代码取证工具)              |   |   当前 rules/ & playbooks/      |
-           | - 终止工具: submit_verdict     |   |   (物理无法访问 Holdout!)       |
-           | - Verifier: EvidenceVerifier   |   | - 终止工具: submit_patch_proposal|
-           +--------------------------------+   | - Verifier: 路径白名单 + Schema  |
-                                                |   + 防御性边界预检              |
-                                                +---------------------------------+
+           +-------------------------------------------------------------------+
+           |  Immutable BoundedAgentLoop (src/yasasa/agent/loop.py, loop_v3)   |
+           |  - 统一标准 OpenAI tools / tool_calls 循环 (1..max_steps)          |
+           |  - 统一协议校验 (<=8 readonly calls/turn 默认, 可配 1..16,         |
+           |    单轮原始调用硬上限 32, 唯一ID, 禁混用终止工具)                   |
+           |  - 统一 BudgetTracker 原子预算 & Fail-Closed 出站脱敏 redaction_v3 |
+           |  - 统一确定性 Verifier Hook (不通过至多 1 次结构化修复)             |
+           |  - 统一脱敏 AgentTrace 账本输出                                    |
+           +-------------------------------------------------------------------+
+                    ▲                       ▲                        ▲
+                    |                       |                        |
+   +----------------+------+   +------------+----------+   +---------+---------------+
+   | Persona 0: Recon      |   | Persona 1: Critic     |   | Persona 2: Evolution    |
+   | (opt-in Stage 0)      |   | (+ FastCodeLocator)   |   | (rsi/agent_patcher.py)  |
+   | - read_project_       |   | - StagingFileSandbox  |   | - Train-Only 源码/Diff  |
+   |   manifest + 5 tools  |   |   (5 只读工具 tools_v3)|   |   + 当前 rules/playbooks|
+   | - submit_rule_overlay |   | - submit_verdict      |   |   (物理无法访问 Holdout)|
+   | - RuleOverlayVerifier |   | - EvidenceVerifier    |   | - submit_patch_proposal |
+   +-----------------------+   |   (verifier_v2)       |   | - 路径白名单 + Schema    |
+                               +-----------------------+   |   + 防御性边界预检       |
+                                                           +-------------------------+
 ```
 
-**工程价值**：审计侧与进化侧复用同一套经过严格安全测试的有界循环，避免双份协议代码漂移；所有新增 Agent 能力天然继承全部 4 层隔离、预算熔断与审计追踪。
+**工程价值**：侦察、审计与进化共享同一套经过严格验证的有界循环，避免多份协议代码漂移；所有 Agent 能力天然继承全部 4 层隔离、预算熔断与审计追踪。
 
 ### 6.2 双通道候选发现（Channel A 主引擎 + Channel B 0-Token Sink 兜底）
 
-为了解决实测中 YASA 对纯工具库（如 `dulwich`）、自定义路由、嵌套装饰器入口漏识以及单分片超时带来的“盲区”，Stage 2 升级为**确定性双通道发现**：
+为覆盖纯工具库（如 `dulwich`）、自定义路由、嵌套装饰器入口及单分片超时带来的盲区，Stage 2 提供**确定性双通道发现**：
 
 ```text
 受控 StagingView (model_access_v2)
   │
   ├── [Channel A: YASA-Engine 正向污点主通道]
-  │     Python (uast4py) / JS&TS (零 uast4py) / --shard-by-subdir
+  │     YASA v0.3.3 | Python (uast4py) / JS&TS (零 uast4py) / --shard-by-subdir
   │     优势: 跨函数符号执行，直接给出 Entrypoint -> Sink 正向污点链
   │
-  └── [Channel B: 0-Token 确定性 Sink 兜底通道] (可配置 auto / always / off)
-        触发条件: Channel A 0 告警、存在超时/解析失败分片、或显式启用双通道模式
+  └── [Channel B: 0-Token 确定性 Sink 兜底通道] (--sink-fallback timeout_only|auto|always|off)
+        触发条件: 默认 timeout_only（仅超时分片/全量超时触发）；auto 同时覆盖健康 0 告警；always 始终启用
         实现: 基于 Python AST / jsts_lexer.py 的纯确定性高危 Sink 扫描器
-              匹配规则包中声明的危险 Sink (如 exec/spawn/os.system/subprocess(shell=True)/
+              匹配规则包中声明的危险 Sink (如 exec/spawn/os.system/subprocess/
               open/fs.readFile/urllib3/aiohttp/fetch)，剔除纯字面量常量参数调用
         输出: 归一化为 NormalizedFinding (checker_id="deterministic_sink_fallback")
               并由同一 BoundedCriticAgent 反向追查调用者 (find_references / read_symbol_definition)
-              判断外部输入是否可达、是否存在鉴权或净化守卫！
+              判断外部输入是否可达、是否存在鉴权或净化守卫
 ```
 
-- **可控成本约束**：Channel B 必须按“文件内去重 + 高危等级排序 + 硬上限 `max_fallback_candidates`”截断，防止大仓兜底候选爆炸耗尽 Token 预算。
-- **零幻觉底线不变**：无论来自 Channel A（正向）还是 Channel B（反向），最终高置信告警必须全部通过 `EvidenceVerifier` 源码硬验真。
+- **可控成本约束**：Channel B 按“文件内去重 + 高危等级排序 + 硬上限 `max_fallback_candidates`”截断，防止大仓兜底候选爆炸耗尽 Token 预算。
+- **零幻觉底线不变**：无论来自 Channel A（正向）还是 Channel B（反向），最终高置信告警必须全部通过 `EvidenceVerifier`（`verifier_v2`）源码硬验真。
 
-### 6.3 进化侧升级为有界 Agent（Bounded Evolution Agent）
+### 6.3 有界进化 Agent（`src/yasasa/rsi/agent_patcher.py`）
 
-替代当前 `rsi/patcher.py` 的固定模板拼接：
-- **输入严格隔离**：只读工具箱仅挂载 **Train Split** 中失败样本的 `pre-patch` / `post-patch` 源码与统一 Diff，以及当前 `artifacts/rules/*.json`、`artifacts/playbooks/*.md`；**Holdout 路径根本不进入工具沙箱**，从架构上保证零数据泄漏。
-- **能力升级**：Evolution Agent 可通过只读工具检查真实被调函数的参数签名、调用上下文与多语言规则结构，经由 `submit_patch_proposal` 产出精准的：
-  - 多语言规则补丁（支持 Python `python_mvp_cwe.json` 与 JS/TS `js_ts_mvp_cwe.json`，精准填写 `fsig`、`args` 索引、`TaintSanitizer` 等）；
-  - 针对性 Playbook 反证/研判指令补丁（`artifacts/playbooks/critic_v1.md` / `prefilter_v1.md`）。
-- **门禁仍完全不可变**：Evolution Agent 只有“提议权”，没有“写盘权”和“裁决权”；补丁必须继续过 `rsi/gatekeeper.py` 的 `/tmp` 副本预检 + Train/Holdout 零退化回归门禁 + 单写者原子提交。
+- **输入严格隔离**：只读工具箱仅挂载 **Train Split** 中失败样本的 `pre-patch` / `post-patch` 源码与统一 Diff，以及当前 `artifacts/rules/*.json`、`artifacts/playbooks/*.md`；**Holdout 路径不进入工具沙箱**，从架构上保证零数据泄漏。
+- **精准提议**：Evolution Agent 通过只读工具检查真实被调函数的参数签名、调用上下文与多语言规则结构，经由 `submit_patch_proposal` 产出多语言规则补丁与针对性 Playbook 补丁（`proposer_mode=deterministic` 保留 `rsi/patcher.py` 确定性回退）。
+- **门禁完全不可变**：Evolution Agent 只有“提议权”，没有“写盘权”和“裁决权”；补丁必须继续过 `rsi/gatekeeper.py` 的 `/tmp` 副本预检 + Train/Holdout 零退化回归门禁 + 单写者原子提交。
 
-### 6.4 统一安全脱敏收敛（`src/yasa_agent/security/`）
+### 6.4 统一安全脱敏（`src/yasasa/security/redaction.py`, `redaction_v3`）
 
-将当前分散在 `gateway/redaction.py`、`report/_sanitize.py` 与 `eval/reporting.py` 的脱敏模式、递归清理与 Fail-Closed 异常收敛为单一权威模块 `src/yasa_agent/security/`，确保 HTTP 出站、SQLite 缓存、Agent Trace、终端输出、审计报告、实验报告与披露草稿使用**完全同一份脱敏策略与版本号**。
+脱敏模式、递归 JSON 清理、凭据检测（`contains_unredacted_credential`）与 Fail-Closed 异常（`RedactionError`）已统一收敛至单一权威模块 `src/yasasa/security/redaction.py`（`REDACTION_POLICY_VERSION = "redaction_v3"`），确保 HTTP 出站、SQLite 缓存、Agent Trace、终端输出、审计报告、实验报告、运行诊断附件、`rule_overlay.json` 与披露草稿使用**完全同一份脱敏策略与版本号**。
 
 ---
 
 ## 7. 版本化数据契约与缓存键设计
 
-### 7.1 冻结 Schema 契约（向后兼容约束）
+### 7.1 冻结 Schema 契约（6 份字节 SHA-256 锁定）
 
 | 契约模型 | 冻结 Schema 文件 | 兼容策略 |
 | --- | --- | --- |
 | `AuditReportV1` (`1.0`) | [audit_report_v1.0.schema.json](../artifacts/schemas/audit_report_v1.0.schema.json) | 永久只读兼容，供历史报告反序列化 |
-| `AuditReport` (`1.1`) | [audit_report_v1.1.schema.json](../artifacts/schemas/audit_report_v1.1.schema.json) | 现行标准，含 `audit_mode`、`agent_trace`、`tool_calls_used`、`advisory_path` 等 |
-| `EvalReport` (`1.0`) | [eval_report_v1.0.schema.json](../artifacts/schemas/eval_report_v1.0.schema.json) | 离线四基线评测报告契约 |
-| `EvolutionRunReport` (`1.0`) | [evolution_report_v1.0.schema.json](../artifacts/schemas/evolution_report_v1.0.schema.json) | 受控 RSI 多轮账本契约 |
+| `AuditReportV11` (`1.1`) | [audit_report_v1.1.schema.json](../artifacts/schemas/audit_report_v1.1.schema.json) | 永久只读兼容，含 `audit_mode`、`investigation_trace` 等 |
+| `AuditReport` (`1.2`) | [audit_report_v1.2.schema.json](../artifacts/schemas/audit_report_v1.2.schema.json) | 现行默认审计报告契约 |
+| `EvalReportV1` (`1.0`) | [eval_report_v1.0.schema.json](../artifacts/schemas/eval_report_v1.0.schema.json) | 永久只读兼容，供历史评测报告反序列化 |
+| `EvalReport` (`1.1`) | [eval_report_v1.1.schema.json](../artifacts/schemas/eval_report_v1.1.schema.json) | 现行默认多基线评测报告契约 |
+| `EvolutionRunReport` (`1.0`) | [evolution_report_v1.0.schema.json](../artifacts/schemas/evolution_report_v1.0.schema.json) | 现行默认受控 RSI 多轮账本契约 |
+
+- 运行期可选独立附件不改动上述 6 份冻结 Schema：`rule_overlay.json`（`rule_overlay_v1`）、`runtime_diagnostics.json`（`1.0`）。
 
 ### 7.2 缓存键防雪崩与策略版本绑定
 
-为了避免“改一条无关规则导致整仓 LLM 缓存雪崩”或“升级安全策略后复用旧缓存”，LLM 缓存键显式绑定：
+为了避免“改一条无关规则导致整仓 LLM 缓存雪崩”或“升级安全策略后复用旧缓存”，SQLite `GatewayCache` 缓存键显式绑定：
 - `repo_fingerprint`（仓库确定性内容指纹）
 - `finding_rule_hash`（Finding 粒度规则哈希，无法可靠映射时安全回退整包 `rule_bundle_hash`）
 - `finding_id` + `stage` + `playbook_hash` + `schema_version`
 - 脱敏端点标识 + 实际模型名 + 强类型生成参数（如 `reasoning_effort`）
-- 四维不可变策略版本指纹：`combined_sha256(TOOL_IMPL_VERSION, ACCESS_POLICY_VERSION, REDACTION_POLICY_VERSION, VERIFIER_VERSION)`
-- 命中缓存后仍须**重新执行当前访问授权、脱敏与源码验真**，绝不盲信历史缓存。
+- 不可变策略版本指纹：`AGENT_LOOP_VERSION`（`loop_v3`）、`TOOL_IMPL_VERSION`（`tools_v3`）、`ACCESS_POLICY_VERSION`（`model_access_v2`）、`REDACTION_POLICY_VERSION`（`redaction_v3`）、`VERIFIER_VERSION`（`verifier_v2`）
+- 非空 Stage 0 `rule_overlay_v1` 生效时额外注入 `rule_overlay_hash`（`off`/回退时省略以保持历史缓存键逐字节兼容）
+- 严格 `line_range` tuple 往返反序列化，命中缓存后仍须**重新执行当前访问授权、脱敏与源码验真**（`RULE_RECON` 命中后重新执行 `RuleOverlayVerifier` 复验），绝不盲信历史缓存。
 
 ---
 
