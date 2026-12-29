@@ -31,7 +31,9 @@ from .models import json_sha256
 
 _TOOL_DIR = Path("~/.yasa-agent/tools/linux-x86-64/yasa")
 _REQUIRED_EXCLUSIONS = (".git", ".yasa-cache")
-_STRICT_INT_KEYS = frozenset({"max_readonly_calls_per_turn", "locator_max_steps"})
+_STRICT_INT_KEYS = frozenset(
+    {"max_readonly_calls_per_turn", "locator_max_steps", "recon_max_steps"}
+)
 _STRICT_BOOL_KEYS = frozenset({"enable_fast_locator"})
 
 
@@ -123,6 +125,8 @@ class Settings(BaseSettings):
     locator_max_steps: Annotated[int, Field(ge=1, le=6), Strict()] = 4
     sink_fallback_mode: Literal["timeout_only", "auto", "always", "off"] = "timeout_only"
     max_fallback_candidates: Annotated[int, Field(ge=1, le=50), Strict()] = 10
+    rule_overlay_mode: Literal["off", "auto"] = "off"
+    recon_max_steps: Annotated[int, Field(ge=1, le=12), Strict()] = 6
     allow_external_source_transfer: bool = False
     cache_path: Path = Path("~/.yasa-cache/gateway_cache.db")
 

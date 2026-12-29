@@ -321,7 +321,30 @@ def execute_audit(
         f"Tokens={total_tokens} ({report.telemetry.usage_status}) | "
         f"CacheHits={report.telemetry.cache_hits}",
     ]
+    overlay_summary = pipeline.last_overlay_summary
+    if overlay_summary is not None and overlay_summary.status != "OFF":
+        if overlay_summary.status in {"APPLIED", "CACHE_HIT"}:
+            skip_note = (
+                f" skipped_entrypoints={overlay_summary.skipped_entrypoints_count}"
+                if overlay_summary.skipped_entrypoints_count
+                else ""
+            )
+            summary_lines.append(
+                f"RuleOverlay={overlay_summary.status} | "
+                f"sources={overlay_summary.sources_count} sinks={overlay_summary.sinks_count} "
+                f"sanitizers={overlay_summary.sanitizers_count} "
+                f"entrypoints={overlay_summary.entrypoints_count}{skip_note}"
+            )
+        elif overlay_summary.status == "FALLBACK_BASE":
+            summary_lines.append(
+                f"RuleOverlay=FALLBACK_BASE | reason={overlay_summary.fallback_reason or 'unknown'}"
+            )
+        else:
+            summary_lines.append(
+                f"RuleOverlay={overlay_summary.status} | cache_hit={overlay_summary.cache_hit}"
+            )
 
+    overlay_json = pipeline.last_overlay_json
     try:
         rendered = write_reports(
             report,
@@ -338,6 +361,7 @@ def execute_audit(
             )
             if collector
             else None,
+            overlay_builder=(lambda: overlay_json) if overlay_json is not None else None,
             elapsed_ms_fn=lambda: _elapsed_ms_since(started_at),
         )
     except ReportWriteError as exc:
@@ -508,6 +532,17 @@ def audit(
         int | None,
         typer.Option("--max-fallback-candidates", help="Channel B 最大兜底候选数（1..50）"),
     ] = None,
+    rule_overlay: Annotated[
+        str | None,
+        typer.Option(
+            "--rule-overlay",
+            help="Stage 0 仓库侦察运行期规则覆盖：off（默认）/ auto",
+        ),
+    ] = None,
+    recon_max_steps: Annotated[
+        int | None,
+        typer.Option("--recon-max-steps", help="Stage 0 侦察最大步数（1..12，默认 6）"),
+    ] = None,
     emit_advisories: Annotated[
         bool,
         typer.Option(
@@ -552,6 +587,10 @@ def audit(
         cli_overrides["sink_fallback_mode"] = sink_fallback
     if max_fallback_candidates is not None:
         cli_overrides["max_fallback_candidates"] = max_fallback_candidates
+    if rule_overlay is not None:
+        cli_overrides["rule_overlay_mode"] = rule_overlay
+    if recon_max_steps is not None:
+        cli_overrides["recon_max_steps"] = recon_max_steps
 
     code, lines, _ = execute_audit(
         target_path,
