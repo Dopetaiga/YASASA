@@ -40,6 +40,14 @@ class LoopProtocolError(ValueError):
     """Raised when a model turn violates bounded tool-calling protocol."""
 
 
+class InvalidToolArgumentsError(LoopProtocolError):
+    """Raised when an authorized tool call has malformed or non-object JSON arguments."""
+
+    def __init__(self, message: str, *, tool_name: str) -> None:
+        super().__init__(message)
+        self.tool_name = tool_name
+
+
 def _canonical_args_key(tool_name: str, arguments: Mapping[str, Any]) -> str:
     return json.dumps(
         [tool_name, arguments],
@@ -68,6 +76,7 @@ def validate_turn_tool_calls(
     parsed: list[tuple[str, str, dict[str, Any]]] = []
     has_terminal = False
     has_readonly = False
+    first_arg_error: InvalidToolArgumentsError | None = None
 
     for item in raw_calls:
         call_id = item.get("id")
@@ -101,22 +110,37 @@ def validate_turn_tool_calls(
         elif isinstance(raw_args, str):
             try:
                 decoded = json.loads(raw_args)
-            except ValueError as exc:
-                raise LoopProtocolError(
-                    f"Tool call {call_id} ({name}) arguments are not valid JSON"
-                ) from exc
+            except ValueError:
+                if first_arg_error is None:
+                    first_arg_error = InvalidToolArgumentsError(
+                        f"Tool call {call_id} ({name}) arguments are not valid JSON",
+                        tool_name=name,
+                    )
+                continue
             if not isinstance(decoded, dict):
-                raise LoopProtocolError(f"Tool call {call_id} ({name}) arguments must be an object")
+                if first_arg_error is None:
+                    first_arg_error = InvalidToolArgumentsError(
+                        f"Tool call {call_id} ({name}) arguments must be an object",
+                        tool_name=name,
+                    )
+                continue
             args_dict = decoded
         else:
-            raise LoopProtocolError(f"Tool call {call_id} ({name}) has invalid arguments type")
+            if first_arg_error is None:
+                first_arg_error = InvalidToolArgumentsError(
+                    f"Tool call {call_id} ({name}) has invalid arguments type",
+                    tool_name=name,
+                )
+            continue
 
         parsed.append((call_id, name, args_dict))
 
     if has_terminal and has_readonly:
         raise LoopProtocolError(f"Cannot mix {terminal_tool_name} with read-only tools in one turn")
-    if has_terminal and len(parsed) > 1:
+    if has_terminal and len(raw_calls) > 1:
         raise LoopProtocolError(f"At most one {terminal_tool_name} call is allowed per turn")
+    if first_arg_error is not None:
+        raise first_arg_error
 
     return parsed
 
@@ -159,6 +183,7 @@ class BoundedAgentLoop[T: BaseModel]:
         model_used: str | None = None
         verifier_rejected_once = False
         verifier_repairs_used = 0
+        protocol_arg_repairs_used = 0
         last_step_was_verifier_repair = False
         last_payload: T | None = None
         last_verifier_data: Any = None
@@ -319,6 +344,49 @@ class BoundedAgentLoop[T: BaseModel]:
                         readonly_tool_names=cfg.readonly_tool_names,
                         terminal_tool_name=cfg.terminal_tool_name,
                         allow_readonly=not is_last_step,
+                    )
+                except InvalidToolArgumentsError as exc:
+                    trace.append(
+                        AgentTraceStep(
+                            step_index=step,
+                            tool_name=exc.tool_name,
+                            ok=False,
+                            status_code="INVALID_TOOL_ARGS_JSON",
+                            item_count=0,
+                            elapsed_ms=0,
+                        )
+                    )
+                    if protocol_arg_repairs_used < 1 and not is_last_step:
+                        protocol_arg_repairs_used += 1
+                        safe_content = (
+                            self.gateway.redact_text(turn.content)[:500].strip()
+                            if turn.content
+                            else ""
+                        )
+                        messages.append(
+                            {
+                                "role": "assistant",
+                                "content": safe_content
+                                or "[Malformed tool call arguments omitted]",
+                            }
+                        )
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": (
+                                    f"Your previous `{exc.tool_name}` tool call had invalid JSON "
+                                    "arguments (likely truncated or malformed JSON) and was NOT "
+                                    "executed. Re-issue your tool call with a complete, valid JSON "
+                                    "object matching the schema. Keep string fields concise so the "
+                                    "JSON is not truncated."
+                                ),
+                            }
+                        )
+                        continue
+                    return finish(
+                        "PROTOCOL_ERROR",
+                        redact_log_text(f"Tool protocol violation: {exc}"),
+                        "PROTOCOL",
                     )
                 except LoopProtocolError as exc:
                     return finish(

@@ -72,6 +72,8 @@ _NON_HTTP_RECEIVER_NAMES: frozenset[str] = frozenset(
         "aliases",
         "locks",
         "failures",
+        "verifiers",
+        "tokens",
     }
 )
 _SHELL_INTERPRETERS: frozenset[str] = frozenset(
@@ -257,7 +259,10 @@ def _is_low_priority_path(rel_path: str) -> bool:
     low = _normalize_posix_rel(rel_path).lower()
     if any(low.startswith(prefix) for prefix in _LOW_PRIORITY_PREFIXES):
         return True
-    name = low.rsplit("/", 1)[-1]
+    parts = low.split("/")
+    if any(seg == "__tests__" for seg in parts[:-1]):
+        return True
+    name = parts[-1]
     return ".test." in name or ".spec." in name or name.startswith("test_")
 
 
