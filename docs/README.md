@@ -7,7 +7,9 @@
 | 路径 | 类别 | 范围说明 |
 | --- | --- | --- |
 | [../README.md](../README.md) | 现行入口 | 安装、配置、CLI 命令、纯读取报告、版本政策、`feedback`/`stats` 与测试分组 |
+| [../AGENTS.md](../AGENTS.md) | Agent 共识（SSOT） | 跨协作 Agent 的硬规则、工程门禁、版本不变量与已验证踩坑清单（`CLAUDE.md`/`GEMINI.md` 均指向此文件） |
 | [architecture.md](./architecture.md) | 系统架构（V3.0） | 截至 Change 9 的流水线架构图、Immutable Core 与 4 层权限隔离（含 Stage 0 `RECON` / `rule_overlay_v1`） |
+| [rfcs/change10-agent-architecture-rfc-v1.1.md](./rfcs/change10-agent-architecture-rfc-v1.1.md) | 架构 RFC（已核对源码） | Change 10a/10b：视野解锁（`redaction_v4`/`model_access_v3`）与 `Caseboard` 审计 Agent 主循环 |
 | [roadmap.md](./roadmap.md) | 历史路线图（V3.0） | Change 1–7 已归档里程碑记录 |
 | [benchmarks/change6_ablation_report.md](./benchmarks/change6_ablation_report.md) | 历史消融报告 | Change 6 14 对多文件基准实测对照报告 |
 | [benchmarks/change7_realworld_report.md](./benchmarks/change7_realworld_report.md) | 历史实测报告 | Change 7 `dulwich` 与 `claude-agent-acp` 实测对照数据 |
