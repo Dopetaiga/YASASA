@@ -351,3 +351,113 @@ def test_finding_rule_hash_incremental_and_ambiguous_fallback(settings: Settings
     assert not gw.call_structured("fast", "slice", Reply, ctx1).cache_hit
     assert gw.call_structured("fast", "slice", Reply, ctx2).cache_hit
     assert gw.budget.llm_calls_used == 1
+
+
+def test_cache_corruption_and_prewrite_are_distinct(settings, monkeypatch):
+    from yasasa.gateway.budget import Usage
+    from yasasa.runtime_diagnostics import DiagnosticsCollector, capture
+    from yasasa.security import RedactionError
+
+    buffer = DiagnosticsCollector("audit")
+    usage = Usage(1, 1, 2, False)
+    with (
+        capture(buffer),
+        TieredModelGateway(settings, transport=httpx.MockTransport(lambda _: pytest.fail())) as gw,
+    ):
+        cache = gw.cache
+        cache.store_validated("secret-key", "{", usage)
+        assert cache.get("secret-key", Reply, "model") is None
+        assert cache.get("absent", Reply, "model") is None
+        cache.exclude()
+        assert (cache.cache_misses, cache.read_invalid, cache.excluded) == (2, 1, 1)
+        cache.store_validated("secret-key", '{"answer":"old"}', usage)
+        monkeypatch.setattr(gw._redact, "json_text", lambda _: '{"answer":true}')
+        gw.persist_structured_cache("secret-key", Reply(answer="secret answer"), usage)
+        assert cache.write_invalid == 1
+        assert cache.get("secret-key", Reply, "model").data.answer == "old"
+
+        def fail(_):
+            raise RedactionError()
+
+        monkeypatch.setattr(gw._redact, "json_text", fail)
+        with pytest.raises(RedactionError):
+            gw.persist_structured_cache("secret-key", Reply(answer="secret answer"), usage)
+    result = buffer.build("0" * 16, 0, 0)
+    assert [e.event for e in result.cache_events] == [
+        "STORED",
+        "READ_INVALID",
+        "MISS",
+        "EXCLUDED",
+        "STORED",
+        "WRITE_INVALID",
+        "HIT",
+    ]
+    assert [e.error_class for e in result.cache_events if e.error_class] == [
+        "invalid_json",
+        "schema",
+    ]
+    assert "secret" not in result.model_dump_json()
+
+
+def test_fallback_retry_and_repair_settlements(settings):
+    from yasasa.eval.baselines import RunBudgetLedger
+    from yasasa.runtime_diagnostics import DiagnosticsCollector, capture
+
+    settings.fast = [PRIMARY, BACKUP]
+    replies = iter(
+        [
+            httpx.ReadTimeout("private"),
+            httpx.Response(429),
+            httpx.Response(
+                200,
+                json={
+                    "choices": [{"finish_reason": "unknown private", "message": {"content": "{}"}}]
+                },
+            ),
+            httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {"finish_reason": "stop", "message": {"content": '{"answer":"ok"}'}}
+                    ],
+                    "usage": {
+                        "total_tokens": 10,
+                        "prompt_tokens": 8,
+                        "prompt_tokens_details": {"cached_tokens": 0},
+                    },
+                },
+            ),
+        ]
+    )
+
+    def handler(_):
+        reply = next(replies)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    buffer = DiagnosticsCollector("audit")
+    with (
+        capture(buffer),
+        TieredModelGateway(
+            settings, transport=httpx.MockTransport(handler), sleep=lambda _: None, max_retries=1
+        ) as gw,
+    ):
+        ledger = RunBudgetLedger(gw)
+        start = ledger.cursor()
+        assert gw.call_structured("fast", "private", Reply).used_fallback
+        assert gw.budget.llm_calls_used == 4
+        used = ledger.slice_since(start)
+        assert (used.retries, used.known_cache_requests, used.cached_tokens) == (1, 1, 0)
+        assert ledger.slice_since(ledger.cursor()).cached_tokens is None
+    rows = buffer.build("0" * 16, 0, 0).requests
+    assert [(r.call_id, r.fallback_index, r.retry_index) for r in rows] == [
+        (1, 0, 0),
+        (1, 0, 1),
+        (1, 1, 0),
+        (2, 1, 0),
+    ]
+    assert [r.finish_reason for r in rows] == [None, None, "other", "stop"]
+    assert [r.failure_class for r in rows] == ["TIMEOUT", "RATE_LIMIT", None, None]
+    assert all(r.session_id is None and r.max_output_tokens == 100 for r in rows)
+    assert sum(r.total_tokens for r in rows) == used.total_tokens

@@ -45,6 +45,8 @@ class Usage:
     completion_tokens: int
     total_tokens: int
     estimated: bool
+    is_retry: bool = False
+    cached_tokens: int | None = None
 
     @classmethod
     def from_response(
@@ -57,12 +59,18 @@ class Usage:
             total = usage.get("total_tokens")
             if type(total) is int and total >= 0:
                 prompt = usage.get("prompt_tokens")
+                details = usage.get("prompt_tokens_details")
+                cached = details.get("cached_tokens") if isinstance(details, dict) else None
+                if not (
+                    type(cached) is int and type(prompt) is int and 0 <= cached <= prompt <= total
+                ):
+                    cached = None
                 output = usage.get("completion_tokens")
                 if type(prompt) is not int or not 0 <= prompt <= total:
                     prompt = total - output if type(output) is int and 0 <= output <= total else 0
                 if type(output) is not int or not 0 <= output <= total:
                     output = total - prompt
-                return cls(prompt, output, total, False)
+                return cls(prompt, output, total, False, cached_tokens=cached)
         if isinstance(completion, str):
             comp_len = len(completion)
         elif completion is None:

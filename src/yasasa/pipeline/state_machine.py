@@ -41,6 +41,7 @@ from ..models import (
     ScanDiagnostics,
     SliceSummary,
     TraceHop,
+    json_sha256,
 )
 from ..runner import (
     ACCESS_POLICY_VERSION,
@@ -55,6 +56,7 @@ from ..runner import (
 )
 from ..slicer import AstContextSlicer
 from ..tools import StagingFileSandbox
+from ..tools.runtime_memory import DEFAULT_OPTIONS, Counter, RuntimeOptions, SnapshotMemory
 from .agent_critic import BoundedCriticAgent
 from .schemas import CriticResponse, PreFilterResponse
 from .verifier import VERIFIER_VERSION, EvidenceVerifier, check_verdict_substance
@@ -81,8 +83,8 @@ def _mask_disallowed_hop_snippets(
     return finding.model_copy(update={"hops": masked_hops})
 
 
-def _elapsed_ms(started: float) -> int:
-    return max(0, int((time.monotonic() - started) * 1000))
+def _elapsed_ms(started: int) -> int:
+    return (time.monotonic_ns() - started) // 1_000_000
 
 
 def _build_finding_prompt(
@@ -137,8 +139,12 @@ class AuditPipeline:
         slicer: AstContextSlicer | None = None,
         gateway: TieredModelGateway | None = None,
         verifier: EvidenceVerifier | None = None,
+        runtime_options: RuntimeOptions = DEFAULT_OPTIONS,
+        read_counter: Counter | None = None,
     ) -> None:
         self.settings = settings
+        self.runtime_options = runtime_options
+        self.read_counter = read_counter
         self.runner = runner or YasaPythonRunner(settings)
         self.slicer = slicer or AstContextSlicer(
             max_chars=settings.slice_max_chars,
@@ -233,7 +239,7 @@ class AuditPipeline:
         stage_timings: dict[str, int] = {}
 
         # --- Stage 1: INIT ---
-        t_init = time.monotonic()
+        t_init = time.monotonic_ns()
         profile, _lang_counts = resolve_language_profile(
             self.settings.language,
             resolved_target,
@@ -308,11 +314,20 @@ class AuditPipeline:
 
         stage_timings["INIT"] = _elapsed_ms(t_init)
 
+        memory = None
+        if self.runtime_options != DEFAULT_OPTIONS:
+            memory = SnapshotMemory(
+                run_id,
+                json_sha256(str(staging.staging_dir)),
+                staging.repo_fingerprint,
+                profile.name,
+                self.runtime_options,
+            )
         owns_gateway = False
         gateway = self._external_gateway
         try:
             # --- Stage 2: SCAN ---
-            t_scan = time.monotonic()
+            t_scan = time.monotonic_ns()
             if shard_by_subdir:
                 scan_result = run_sharded_scan(
                     self.runner,
@@ -348,11 +363,13 @@ class AuditPipeline:
             findings = list(scan_result.findings)
             scan_status = diagnostics.run_status
             accessible_set = staging.model_accessible_files
-            sandbox = StagingFileSandbox(staging.staging_dir, accessible_set)
+            sandbox = StagingFileSandbox(
+                staging.staging_dir, accessible_set, memory=memory, counter=self.read_counter
+            )
 
             # Non-recoverable non-timeout scan failure: never disguise as clean 0 findings
             if scan_status in {"CONFIG_ERROR", "ENGINE_ERROR", "INVALID_OUTPUT"}:
-                t_rep = time.monotonic()
+                t_rep = time.monotonic_ns()
                 stage_timings["REPORT"] = _elapsed_ms(t_rep)
                 return AuditReport(
                     schema_version=SCHEMA_VERSION,
@@ -425,7 +442,7 @@ class AuditPipeline:
 
             # Full TIMED_OUT with 0 fallback candidates -> keep TIMED_OUT (exit 3), 0 LLM calls
             if scan_status == "TIMED_OUT" and not findings:
-                t_rep = time.monotonic()
+                t_rep = time.monotonic_ns()
                 stage_timings["REPORT"] = _elapsed_ms(t_rep)
                 return AuditReport(
                     schema_version=SCHEMA_VERSION,
@@ -450,7 +467,7 @@ class AuditPipeline:
             # Confirmed 0 findings: short-circuit directly to REPORT with 0 LLM calls
             # (If scan_status == "PARTIAL" due to parse_failures, keep root_status="PARTIAL")
             if not findings:
-                t_rep = time.monotonic()
+                t_rep = time.monotonic_ns()
                 stage_timings["REPORT"] = _elapsed_ms(t_rep)
                 return AuditReport(
                     schema_version=SCHEMA_VERSION,
@@ -473,7 +490,7 @@ class AuditPipeline:
                 )
 
             # --- Stage 3: SLICE (with hop.snippet masking for non-accessible files) ---
-            t_slice = time.monotonic()
+            t_slice = time.monotonic_ns()
             allowed_files = set(accessible_set)
             findings = [_mask_disallowed_hop_snippets(f, accessible_set) for f in findings]
             slices_by_id: dict[str, ContextSlice] = {}
@@ -541,7 +558,7 @@ class AuditPipeline:
 
                 # Stage 4: PRE_FILTER (fast tier, optional if no fast endpoints or skipped)
                 if not skip_prefilter and self.settings.fast and "prefilter" in playbooks.texts:
-                    t_pf = time.monotonic()
+                    t_pf = time.monotonic_ns()
                     pf_prompt = _build_finding_prompt(
                         playbooks.texts["prefilter"], finding, ctx_slice
                     )
@@ -563,7 +580,7 @@ class AuditPipeline:
                             extra_cache_parts=extra_policy_parts,
                         )
                     except BudgetExceededError as exc:
-                        t_prefilter_total += _elapsed_ms(t_pf)
+                        t_prefilter_total += time.monotonic_ns() - t_pf
                         budget_exhausted = True
                         verdicts.append(
                             AuditVerdict(
@@ -577,7 +594,7 @@ class AuditPipeline:
                         )
                         continue
                     except (SchemaValidationFailedError, ModelGatewayError) as exc:
-                        t_prefilter_total += _elapsed_ms(t_pf)
+                        t_prefilter_total += time.monotonic_ns() - t_pf
                         verdicts.append(
                             AuditVerdict(
                                 finding_id=finding.finding_id,
@@ -590,7 +607,7 @@ class AuditPipeline:
                         )
                         continue
 
-                    t_prefilter_total += _elapsed_ms(t_pf)
+                    t_prefilter_total += time.monotonic_ns() - t_pf
                     if pf_resp.data.drop_as_false_positive:
                         verdicts.append(
                             AuditVerdict(
@@ -633,11 +650,12 @@ class AuditPipeline:
                     outcome = agent.investigate(
                         finding=finding,
                         prompt=critic_prompt,
+                        playbook=playbooks.texts["critic"].strip(),
                         sandbox=sandbox,
                         cache_context=agent_cache,
                     )
-                    t_critic_total += outcome.critic_ms
-                    t_verify_total += outcome.verify_ms
+                    t_critic_total += outcome.critic_ns
+                    t_verify_total += outcome.verify_ns
                     if outcome.budget_tripped:
                         budget_exhausted = True
                     verdicts.append(outcome.verdict)
@@ -657,7 +675,7 @@ class AuditPipeline:
                 final_verdict: AuditVerdict | None = None
 
                 for attempt in range(2):
-                    t_cr = time.monotonic()
+                    t_cr = time.monotonic_ns()
                     try:
                         cr_resp = gateway.call_structured(
                             "strong",
@@ -670,7 +688,7 @@ class AuditPipeline:
                             store_in_cache=False,
                         )
                     except BudgetExceededError as exc:
-                        t_critic_total += _elapsed_ms(t_cr)
+                        t_critic_total += time.monotonic_ns() - t_cr
                         budget_exhausted = True
                         final_verdict = AuditVerdict(
                             finding_id=finding.finding_id,
@@ -683,7 +701,7 @@ class AuditPipeline:
                         )
                         break
                     except (SchemaValidationFailedError, ModelGatewayError) as exc:
-                        t_critic_total += _elapsed_ms(t_cr)
+                        t_critic_total += time.monotonic_ns() - t_cr
                         final_verdict = AuditVerdict(
                             finding_id=finding.finding_id,
                             status="LLM_ERROR",
@@ -694,10 +712,10 @@ class AuditPipeline:
                             hallucination_rejected=had_hallucination_rejection,
                         )
                         break
-                    t_critic_total += _elapsed_ms(t_cr)
+                    t_critic_total += time.monotonic_ns() - t_cr
 
                     # Deterministic Evidence + Lightweight Anti-Placeholder Verification
-                    t_vf = time.monotonic()
+                    t_vf = time.monotonic_ns()
                     raw_citations = [
                         EvidenceCitation(
                             file_path=item.file_path,
@@ -720,7 +738,7 @@ class AuditPipeline:
                         cr_resp.data.remediation_suggestion,
                         status=cr_resp.data.status,
                     )
-                    t_verify_total += _elapsed_ms(t_vf)
+                    t_verify_total += time.monotonic_ns() - t_vf
 
                     if ver_result.passed and not stub_failures:
                         if (
@@ -738,6 +756,8 @@ class AuditPipeline:
                                     cr_resp.usage_estimated,
                                 ),
                             )
+                        elif cr_resp.used_fallback:
+                            gateway.cache.exclude()
                         final_verdict = AuditVerdict(
                             finding_id=finding.finding_id,
                             status=cr_resp.data.status,
@@ -753,6 +773,7 @@ class AuditPipeline:
                         )
                         break
 
+                    gateway.cache.exclude()
                     # Track source-citation hallucination rejection independently of stub rejects
                     if not ver_result.passed:
                         had_hallucination_rejection = True
@@ -796,12 +817,12 @@ class AuditPipeline:
                 assert final_verdict is not None
                 verdicts.append(final_verdict)
 
-            stage_timings["PRE_FILTER"] = t_prefilter_total
-            stage_timings["CRITIC"] = t_critic_total
-            stage_timings["VERIFY_EVIDENCE"] = t_verify_total
+            stage_timings["PRE_FILTER"] = t_prefilter_total // 1_000_000
+            stage_timings["CRITIC"] = t_critic_total // 1_000_000
+            stage_timings["VERIFY_EVIDENCE"] = t_verify_total // 1_000_000
 
             # --- Stage 7: REPORT assembly ---
-            t_rep = time.monotonic()
+            t_rep = time.monotonic_ns()
             hallucination_rejected_count = sum(1 for v in verdicts if v.hallucination_rejected)
             if gateway is not None:
                 gw_tel = gateway.telemetry_fields()
@@ -854,6 +875,8 @@ class AuditPipeline:
                 telemetry=telemetry,
             )
         finally:
+            if memory is not None:
+                memory.clear()
             if owns_gateway and gateway is not None:
                 gateway.close()
             staging.cleanup()

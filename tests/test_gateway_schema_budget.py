@@ -191,3 +191,25 @@ def test_in_flight_reservations_across_threads() -> None:
     assert gateway.budget.in_flight_reserved == 0
     assert gateway.budget.llm_calls_used == 1
     assert gateway.budget.tokens_by_tier == {"fast": 5}
+
+
+def test_cached_tokens_require_raw_provider_counts():
+    from yasasa.gateway.budget import Usage
+
+    for prompt in [None, True, 100, 121]:
+        for cached in [None, -1, True, 101, 0, 40]:
+            sample = Usage.from_response(
+                dict(
+                    prompt_tokens=prompt,
+                    total_tokens=120,
+                    completion_tokens=20,
+                    prompt_tokens_details=dict(cached_tokens=cached),
+                ),
+                100,
+                "",
+            )
+            expected = (
+                cached if prompt == 100 and type(cached) is int and 0 <= cached <= 100 else None
+            )
+            assert sample.cached_tokens == expected
+    assert Usage.from_response(None, 100, "").cached_tokens is None

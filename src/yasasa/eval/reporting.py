@@ -14,6 +14,7 @@ import jinja2
 from pydantic import BaseModel
 
 from ..report import ReportWriteError
+from ..runtime_diagnostics import FILENAME, RuntimeDiagnostics, serialize_diagnostics
 from ..security import HEADER_FIELD_PATTERN, REDACTED_TOKEN, Redactor
 from .models import (
     AnyEvalReport,
@@ -321,7 +322,7 @@ def _check_dir_target(path: Path) -> None:
 
 
 def _publish(
-    documents: dict[Path, str],
+    documents: dict[Path, str | Callable[[], str]],
     json_path: Path,
     json_builder: Callable[[], str],
     run_dir: Path,
@@ -349,7 +350,7 @@ def _publish(
             with NamedTemporaryFile(
                 mode="w", encoding="utf-8", newline="", dir=path.parent, delete_on_close=False
             ) as staged:
-                staged.write(content)
+                staged.write(content() if callable(content) else content)
                 staged.close()
                 _check_target(path)
                 os.replace(staged.name, path)
@@ -382,6 +383,7 @@ def write_eval_reports(
     *,
     extra_secrets: Sequence[str] = (),
     elapsed_ms_fn: Callable[[], int] | None = None,
+    diagnostics_builder: Callable[[], RuntimeDiagnostics] | None = None,
 ) -> EvalReportPaths:
     try:
         cleaned = sanitize_eval_report(report, extra_secrets=extra_secrets)
@@ -405,6 +407,10 @@ def write_eval_reports(
             final = final.model_copy(update={"elapsed_ms": elapsed_ms_fn()})
         return final.model_dump_json(indent=2)
 
+    if diagnostics_builder is not None:
+        documents[directory / FILENAME] = lambda: serialize_diagnostics(
+            diagnostics_builder(), cleaned.run_id, "eval", extra_secrets
+        )
     _publish(documents, paths.json_path, _build_json, directory, cleaned.run_status)
     return paths
 

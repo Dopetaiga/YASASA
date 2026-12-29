@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 import jinja2
 
 from ..models import AnyAuditReport, AuditReportV13
+from ..runtime_diagnostics import FILENAME, RuntimeDiagnostics, serialize_diagnostics
 from ._advisory import eligible_advisory_items, render_advisory_markdown, write_advisory_drafts
 from ._markdown import markdown
 from ._sanitize import sanitize_report
@@ -137,6 +138,7 @@ def write_reports(
     extra_secrets: Sequence[str] = (),
     emit_advisories: bool = False,
     elapsed_ms_fn: Callable[[], int] | None = None,
+    diagnostics_builder: Callable[[], RuntimeDiagnostics] | None = None,
 ) -> RenderedReportPaths:
     """Publish redacted display files first, then atomically publish audit_report.json last."""
     from ..runner.staging import validate_output_dir
@@ -180,6 +182,13 @@ def write_reports(
         ):
             target = path.name
             _stage_and_replace(path, content)
+
+        if diagnostics_builder is not None:
+            target = FILENAME
+            attachment = serialize_diagnostics(
+                diagnostics_builder(), cleaned.run_id, "audit", extra_secrets
+            )
+            _stage_and_replace(run_dir / FILENAME, attachment)
 
         if elapsed_ms_fn is not None and isinstance(cleaned, AuditReportV13):
             cleaned = cleaned.model_copy(update={"elapsed_ms": elapsed_ms_fn()})

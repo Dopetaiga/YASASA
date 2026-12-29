@@ -55,7 +55,10 @@ from ..models import (
     compute_finding_id,
 )
 from ..pipeline import AuditPipeline, EvidenceVerifier
-from ..runner import CommandBuilder, YasaPythonRunner
+from ..pipeline.agent_critic import _policy_version_hash
+from ..runner import CommandBuilder, YasaPythonRunner, compute_directory_fingerprint
+from ..runtime_diagnostics import emit, enabled
+from ..tools.runtime_memory import DEFAULT_OPTIONS, RuntimeOptions
 from .config import ExperimentSettings
 from .dataset import DatasetConfigError, LoadedBenchmark, export_case_snapshots
 from .models import (
@@ -208,6 +211,8 @@ class _SettlementEvent:
     tier: Tier
     total_tokens: int
     estimated: bool
+    is_retry: bool
+    cached_tokens: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -218,6 +223,9 @@ class UsageSlice:
     usage_status: UsageStatus
     cache_hits: int
     cache_misses: int
+    retries: int = 0
+    known_cache_requests: int = 0
+    cached_tokens: int | None = None
 
 
 class RunBudgetLedger:
@@ -233,6 +241,8 @@ class RunBudgetLedger:
                     tier=tier,
                     total_tokens=usage.total_tokens,
                     estimated=usage.estimated,
+                    is_retry=usage.is_retry,
+                    cached_tokens=usage.cached_tokens,
                 )
             )
 
@@ -278,7 +288,11 @@ class RunBudgetLedger:
         else:
             usage_status = "mixed"
 
+        known = [e.cached_tokens for e in events if e.cached_tokens is not None]
         return UsageSlice(
+            retries=sum(e.is_retry for e in events),
+            known_cache_requests=len(known),
+            cached_tokens=sum(known) if known else None,
             tokens_by_tier=tiers,
             total_tokens=sum(tiers.values()),
             llm_calls_used=max(0, int(tel["llm_calls_used"]) - calls_start),  # type: ignore[arg-type]
@@ -319,7 +333,11 @@ def combine_usage_slices(slices: Sequence[UsageSlice]) -> UsageSlice:
     else:
         status = "none"
 
+    known = [sl.cached_tokens for sl in slices if sl.cached_tokens is not None]
     return UsageSlice(
+        retries=sum(sl.retries for sl in slices),
+        known_cache_requests=sum(sl.known_cache_requests for sl in slices),
+        cached_tokens=sum(known) if known else None,
         tokens_by_tier=tiers,
         total_tokens=sum(tiers.values()),
         llm_calls_used=calls,
@@ -699,8 +717,23 @@ def evaluate_baseline(
     skip_binary_check: bool = False,
     yasa_version_override: str | None = None,
     git_bin: str | None = None,
+    runtime_options: RuntimeOptions = DEFAULT_OPTIONS,
+    response_version: str | None = None,
 ) -> BaselineEvaluation:
     """Evaluate one baseline across all train and holdout cases using a shared gateway ledger."""
+    diagnostics = enabled()
+    start = ledger.cursor() if diagnostics else None
+    reads = dict(physical_reads=0, bytes_read=0, read_hits=0, observation_hits=0)
+
+    def count_read(kind: str, value: int) -> None:
+        reads[kind] += value
+
+    snapshots = []
+    workload = (
+        combined_sha256(benchmark.manifest.model_dump(mode="json"), response_version)
+        if diagnostics
+        else None
+    )
     eff_playbooks = playbook_paths or DEFAULT_PLAYBOOK_RELATIVE_PATHS
     case_profiles: dict[str, LanguageProfile] = {
         c.case_id: resolve_eval_case_profile(c, global_language=audit_settings.language)
@@ -782,6 +815,14 @@ def evaluate_baseline(
                     git_bin=git_bin,
                 ) as snap:
                     extra_notes.extend(snap.warnings)
+                    if diagnostics:
+                        snapshots.append(
+                            combined_sha256(
+                                case.case_id,
+                                compute_directory_fingerprint(snap.pre_dir),
+                                compute_directory_fingerprint(snap.post_dir),
+                            )
+                        )
                     if baseline == "pure_yasa_default":
                         default_rule_file = default_rule_files[case_profile.name]
                         pre_report = _run_pure_yasa_phase(
@@ -829,7 +870,12 @@ def evaluate_baseline(
                         case_settings = eval_audit_settings.model_copy(
                             update={"language": case_profile.name}
                         )
-                        case_pipeline = AuditPipeline(case_settings, gateway=gateway)
+                        case_pipeline = AuditPipeline(
+                            case_settings,
+                            gateway=gateway,
+                            read_counter=count_read if diagnostics else None,
+                            runtime_options=runtime_options,
+                        )
                         case_rules = rules_by_lang[case_profile.name]
                         pre_report = _project_for_eval_scoring(
                             case_pipeline.run(
@@ -941,6 +987,55 @@ def evaluate_baseline(
         cache_hits=overall_usage.cache_hits,
         cache_misses=overall_usage.cache_misses,
     )
+    if start is not None:
+        used = ledger.slice_since(start)
+        public = eval_audit_settings.redacted_dict()
+        for key in ("strong", "fast", "cache_path", "yaml_path", "yasa_path", "uast4py_path"):
+            public.pop(key, None)
+        routes = [
+            (tier, gateway.endpoint_identity(ep), ep.reasoning_effort)
+            for tier in ("strong", "fast")
+            for ep in gateway.routes_for_tier(tier)
+        ]
+        models = sorted(
+            {
+                v.model_used
+                for reports in case_reports.values()
+                for report in (reports.pre_report, reports.post_report)
+                if report
+                for v in report.verdicts
+                if v.model_used
+            }
+        )
+        emit(
+            "comparisons",
+            baseline=baseline,
+            workload_hash=combined_sha256(workload, snapshots),
+            config_hash=combined_sha256(
+                public,
+                rule_hash,
+                pb_hashes,
+                _policy_version_hash(),
+                effective_offline_llm,
+                skip_prefilter,
+                gateway.effective_output_limit(),
+            ),
+            routes_hash=combined_sha256(routes, models)
+            if routes and baseline != "pure_yasa_default"
+            else None,
+            layout=runtime_options.layout,
+            reuse=runtime_options.reuse,
+            notes=runtime_options.notes,
+            cache_state="unknown",
+            usage_status=used.usage_status,
+            requests=used.llm_calls_used,
+            retries=used.retries,
+            result_hits=used.cache_hits,
+            result_misses=used.cache_misses,
+            known_cache_requests=used.known_cache_requests,
+            cached_tokens=used.cached_tokens,
+            **reads,
+        )
     return BaselineEvaluation(
         result=result,
         case_reports=case_reports,
@@ -964,6 +1059,8 @@ def run_benchmark_evaluation(
     skip_binary_check: bool = False,
     yasa_version_override: str | None = None,
     git_bin: str | None = None,
+    runtime_options: RuntimeOptions = DEFAULT_OPTIONS,
+    response_version: str | None = None,
 ) -> EvalReport:
     """Run selected baselines under ONE shared TieredModelGateway & BudgetTracker."""
     if len(set(baselines)) != len(baselines):
@@ -1005,6 +1102,8 @@ def run_benchmark_evaluation(
                 baseline,
                 benchmark,
                 audit_settings,
+                runtime_options=runtime_options,
+                response_version=response_version,
                 gateway=gateway,
                 ledger=ledger,
                 rule_paths=r_paths,

@@ -433,3 +433,184 @@ def test_check_verdict_substance_relaxed_boundaries_and_agent_stub_repair(
     if fail_db.exists():
         with sqlite3.connect(fail_db) as db:
             assert db.execute("SELECT count(*) FROM gateway_cache").fetchone()[0] == 0
+
+
+def test_session_strict_line_range_roundtrip():
+    import pytest
+    from pydantic import ValidationError
+
+    from yasasa.models import ToolTraceStep
+    from yasasa.pipeline.schemas import CachedAgentSession, CriticResponse
+
+    step = ToolTraceStep(
+        step_index=1,
+        tool_name="read_file_lines",
+        ok=True,
+        status_code="OK",
+        elapsed_ms=0,
+        line_range=(3, 7),
+    )
+    session = CachedAgentSession(
+        critic_response=CriticResponse(
+            status="FALSE_POSITIVE",
+            confidence=1.0,
+            falsification_summary="checked",
+            remediation_suggestion="none",
+        ),
+        investigation_trace=[step],
+    )
+    assert CachedAgentSession.model_validate_json(session.model_dump_json(), strict=True) == session
+    raw = step.model_dump()
+    assert ToolTraceStep.model_validate(raw, strict=True) == step
+    assert ToolTraceStep.model_validate(dict(raw, line_range="L3-L7"), strict=True) == step
+    for value in ([3, 7], "L3-L7"):
+        with pytest.raises(ValidationError):
+            ToolTraceStep.model_validate(dict(raw, line_range=value), strict=True, context="report")
+    assert (
+        ToolTraceStep.model_validate_json(
+            json.dumps(dict(raw, line_range=None)), strict=True
+        ).line_range
+        is None
+    )
+    for value in ([7, 3], [3], [True, 7], [0, 7], ["3", 7], "3-7"):
+        with pytest.raises(ValidationError):
+            ToolTraceStep.model_validate_json(json.dumps(dict(raw, line_range=value)), strict=True)
+
+
+def test_session_reopen_verifier_history_limits_and_timing(tmp_path, monkeypatch):
+    import time
+
+    import pytest
+
+    from yasasa.runtime_diagnostics import DiagnosticsCollector, capture
+    from yasasa.tools import ToolDispatcher
+
+    finding = _sample_finding()
+    ctx = CacheContext("r", "h", finding.finding_id, "CRITIC_AGENT", "pb", "1")
+    sandbox = StagingFileSandbox(tmp_path, ["a.py"])
+    (tmp_path / "a.py").write_text("a\nb\nc\nd\ne\nf\ng\n")
+    ep = Endpoint(base_url="http://localhost/v1", model="mock")
+    settings = Settings(
+        cache_path=tmp_path / "a.db", strong=[ep], fast=[ep], max_output_tokens=1024
+    )
+    now = 0
+    monkeypatch.setattr(time, "monotonic_ns", lambda: now)
+    original = ToolDispatcher.execute_readonly
+
+    def timed(*args, **kwargs):
+        nonlocal now
+        now += 50_000_000
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(ToolDispatcher, "execute_readonly", timed)
+    verifier = EvidenceVerifier()
+    verify = verifier.verify
+
+    def timed_verify(*args, **kwargs):
+        nonlocal now
+        now += 7_000_000
+        return verify(*args, **kwargs)
+
+    monkeypatch.setattr(verifier, "verify", timed_verify)
+    verdict = dict(
+        status="HIGH_CONFIDENCE",
+        confidence=0.9,
+        falsification_summary="Checked the full sample.",
+        remediation_suggestion="Use a fixed constant.",
+        evidence=[
+            dict(file_path="a.py", start_line=3, end_line=3, symbol_or_quote="c", reason="sample")
+        ],
+    )
+    calls = iter(
+        [
+            ("read_file_lines", dict(file_path="a.py", start_line=3, end_line=7)),
+            ("submit_verdict", verdict),
+        ]
+    )
+
+    def handler(req):
+        nonlocal now
+        now += 50_000_000
+        name, args = next(calls)
+        assert json.loads(req.content)["max_tokens"] == 1024
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "tool_calls": [
+                                {
+                                    "id": "private",
+                                    "function": {"name": name, "arguments": json.dumps(args)},
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+
+    args = dict(finding=finding, prompt="secret prompt", sandbox=sandbox, cache_context=ctx)
+    buffer = DiagnosticsCollector("audit")
+    with (
+        capture(buffer),
+        TieredModelGateway(settings, transport=httpx.MockTransport(handler)) as gw,
+    ):
+        persist = gw.persist_structured_cache
+
+        def delayed(*args):
+            nonlocal now
+            now += 3_000_000
+            persist(*args)
+
+        monkeypatch.setattr(gw, "persist_structured_cache", delayed)
+        first = BoundedCriticAgent(gw, verifier, enable_fast_locator=True).investigate(**args)
+        assert (first.critic_ms, first.verify_ms, first.readonly_ms, first.llm_ms) == (
+            153,
+            7,
+            50,
+            100,
+        )
+        assert first.verdict.verification_status == "PASSED"
+        assert first.verdict.investigation_trace[0].line_range == (3, 7)
+    with (
+        capture(buffer),
+        TieredModelGateway(settings, transport=httpx.MockTransport(lambda _: pytest.fail())) as gw,
+    ):
+        agent = BoundedCriticAgent(
+            gw,
+            verifier,
+            enable_fast_locator=True,
+            max_output_tokens=1024,
+            locator_max_output_tokens=1024,
+        )
+        warm = agent.investigate(**args)
+        assert (
+            warm.verdict.cache_hit
+            and warm.verdict.investigation_trace == first.verdict.investigation_trace
+        )
+        assert warm.verifier_rejected_once is None and warm.terminated_reason is None
+        assert warm.critic_ms == warm.readonly_ms == warm.attempted_turns == 0
+        assert gw.budget.settled_tokens == gw.budget.llm_calls_used == 0
+        (tmp_path / "a.py").write_text("a\nb\nz\nd\ne\nf\ng\n")
+        assert agent.investigate(**args).verdict.verification_status == "FAILED"
+
+        def key():
+            return agent._build_cache_key(
+                ctx, [dict(role="user", content="sample")], [], locator_active=True
+            )[0]
+
+        base = key()
+        agent.locator_max_output_tokens = 2048
+        assert key() != base
+        agent.locator_max_output_tokens = 1024
+        agent.max_output_tokens = 2048
+        assert key() != base
+    data = buffer.build("a" * 16, 185, 180)
+    assert len(data.sessions) == 3 and len(data.requests) == 2 and len(data.observations) == 1
+    assert data.unattributed_ms == 5 and data.sessions[0].attempted_turns == 2
+    assert all(
+        raw not in data.model_dump_json()
+        for raw in ["secret prompt", "private", "a.py", "Checked the full sample"]
+    )

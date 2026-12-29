@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import time
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from typing import Any
 
 from pydantic import BaseModel, ValidationError
@@ -16,12 +17,15 @@ from ..gateway import (
     strip_markdown_fences,
 )
 from ..gateway.budget import Usage
+from ..gateway.client import failure_class
+from ..runtime_diagnostics import emit
 from ..security import RedactionError, redact_log_text
 from .types import (
     AgentLoopConfig,
     AgentLoopOutcome,
     AgentTraceStep,
     ReadonlyToolHandler,
+    TerminatedReason,
     VerifierResult,
 )
 
@@ -164,8 +168,8 @@ class BoundedAgentLoop[T: BaseModel]:
         agg_comp_tok = 0
         agg_total_tok = 0
         any_estimated = False
-        llm_ms = 0
-        verifier_ms = 0
+        llm_ns = 0
+        verifier_ns = 0
 
         final_choice = (
             cfg.final_step_tool_choice
@@ -182,8 +186,47 @@ class BoundedAgentLoop[T: BaseModel]:
             "Do not output placeholder text."
         )
 
-        def _usage() -> Usage:
-            return Usage(agg_prompt_tok, agg_comp_tok, agg_total_tok, any_estimated)
+        attempted_turns = readonly_ns = 0
+
+        def finish(
+            reason: TerminatedReason, error: str | None, failure: str | None
+        ) -> AgentLoopOutcome[T]:
+            return AgentLoopOutcome(
+                payload=last_payload if reason == "SUBMITTED" else None,
+                last_payload=last_payload,
+                terminated_reason=reason,
+                trace=trace,
+                verifier_rejected_once=verifier_rejected_once,
+                verifier_data=last_verifier_data,
+                verifier_failures=last_verifier_failures,
+                pinned_endpoint_index=pinned_idx,
+                trust_domain=active_domain,
+                model_used=model_used,
+                mixed_model=mixed_model,
+                usage=Usage(agg_prompt_tok, agg_comp_tok, agg_total_tok, any_estimated),
+                llm_ns=llm_ns,
+                verifier_ns=verifier_ns,
+                readonly_ns=readonly_ns,
+                attempted_turns=attempted_turns,
+                error_reason=error,
+                failure_class=failure,
+            )
+
+        def deliver(step_trace: AgentTraceStep, content: str, call_id: str, ordinal: int) -> int:
+            trace.append(replace(step_trace, delivered_chars=len(content)))
+            messages.append({"role": "tool", "tool_call_id": call_id, "content": content})
+            emit(
+                "observations",
+                turn=step_trace.step_index,
+                ordinal=ordinal,
+                tool_name=step_trace.tool_name,
+                status_code=step_trace.status_code,
+                truncated=step_trace.truncated,
+                reasons=list(step_trace.reasons),
+                delivered_chars=len(content),
+                elapsed_ms=step_trace.elapsed_ms,
+            )
+            return len(content)
 
         for step in range(1, cfg.max_steps + 1):
             was_verifier_repair = last_step_was_verifier_repair
@@ -205,7 +248,8 @@ class BoundedAgentLoop[T: BaseModel]:
                 else:
                     turn_messages.append({"role": "user", "content": final_step_hint})
 
-            t_turn = time.monotonic()
+            attempted_turns += 1
+            t_turn = time.monotonic_ns()
             try:
                 turn = self.gateway.call_with_tools(
                     cfg.tier,
@@ -221,45 +265,19 @@ class BoundedAgentLoop[T: BaseModel]:
                 # Terminating Fail-Closed error: propagate upward without swallowing or fallback.
                 raise
             except BudgetExceededError as exc:
-                llm_ms += max(0, int((time.monotonic() - t_turn) * 1000))
-                return AgentLoopOutcome(
-                    payload=None,
-                    last_payload=last_payload,
-                    terminated_reason="BUDGET_EXCEEDED",
-                    trace=trace,
-                    verifier_rejected_once=verifier_rejected_once,
-                    verifier_data=last_verifier_data,
-                    verifier_failures=last_verifier_failures,
-                    pinned_endpoint_index=pinned_idx,
-                    trust_domain=active_domain,
-                    model_used=model_used,
-                    mixed_model=mixed_model,
-                    usage=_usage(),
-                    llm_ms=llm_ms,
-                    verifier_ms=verifier_ms,
-                    error_reason=redact_log_text(str(exc)) or "Budget exceeded",
+                llm_ns += time.monotonic_ns() - t_turn
+                return finish(
+                    "BUDGET_EXCEEDED", redact_log_text(str(exc)) or "Budget exceeded", "BUDGET"
                 )
             except ModelGatewayError as exc:
-                llm_ms += max(0, int((time.monotonic() - t_turn) * 1000))
-                return AgentLoopOutcome(
-                    payload=None,
-                    last_payload=last_payload,
-                    terminated_reason="GATEWAY_ERROR",
-                    trace=trace,
-                    verifier_rejected_once=verifier_rejected_once,
-                    verifier_data=last_verifier_data,
-                    verifier_failures=last_verifier_failures,
-                    pinned_endpoint_index=pinned_idx,
-                    trust_domain=active_domain,
-                    model_used=model_used,
-                    mixed_model=mixed_model,
-                    usage=_usage(),
-                    llm_ms=llm_ms,
-                    verifier_ms=verifier_ms,
-                    error_reason=redact_log_text(f"Agent gateway failed: {exc}"),
+                llm_ns += time.monotonic_ns() - t_turn
+                return finish(
+                    "GATEWAY_ERROR",
+                    redact_log_text(f"Agent gateway failed: {exc}"),
+                    failure_class(exc.failures[-1][1]) if exc.failures else "OTHER",
                 )
 
-            llm_ms += max(0, int((time.monotonic() - t_turn) * 1000))
+            llm_ns += time.monotonic_ns() - t_turn
             if pinned_idx is None:
                 pinned_idx = turn.endpoint_index
             if turn.trust_domain is not None:
@@ -303,21 +321,10 @@ class BoundedAgentLoop[T: BaseModel]:
                         allow_readonly=not is_last_step,
                     )
                 except LoopProtocolError as exc:
-                    return AgentLoopOutcome(
-                        payload=None,
-                        last_payload=last_payload,
-                        terminated_reason="PROTOCOL_ERROR",
-                        trace=trace,
-                        verifier_rejected_once=verifier_rejected_once,
-                        verifier_data=last_verifier_data,
-                        verifier_failures=last_verifier_failures,
-                        pinned_endpoint_index=pinned_idx,
-                        model_used=model_used,
-                        mixed_model=mixed_model,
-                        usage=_usage(),
-                        llm_ms=llm_ms,
-                        verifier_ms=verifier_ms,
-                        error_reason=redact_log_text(f"Tool protocol violation: {exc}"),
+                    return finish(
+                        "PROTOCOL_ERROR",
+                        redact_log_text(f"Tool protocol violation: {exc}"),
+                        "PROTOCOL",
                     )
 
                 messages.append(
@@ -350,22 +357,17 @@ class BoundedAgentLoop[T: BaseModel]:
                                 },
                                 ensure_ascii=False,
                             )
-                            trace.append(
+                            turn_obs_chars += deliver(
                                 AgentTraceStep(
                                     step_index=step,
                                     tool_name=tool_name,
                                     ok=False,
                                     status_code="BATCH_LIMIT_SKIPPED",
-                                )
+                                ),
+                                skip_obs,
+                                call_id,
+                                idx_in_turn + 1,
                             )
-                            messages.append(
-                                {
-                                    "role": "tool",
-                                    "tool_call_id": call_id,
-                                    "content": skip_obs,
-                                }
-                            )
-                            turn_obs_chars += len(skip_obs)
                             continue
 
                         # 2. Duplicate suppression (single owner in BoundedAgentLoop)
@@ -382,23 +384,18 @@ class BoundedAgentLoop[T: BaseModel]:
                                 },
                                 ensure_ascii=False,
                             )
-                            trace.append(
+                            turn_obs_chars += deliver(
                                 AgentTraceStep(
                                     step_index=step,
                                     tool_name=tool_name,
                                     ok=True,
                                     status_code="DUPLICATE_SUPPRESSED",
                                     duplicate_suppressed=True,
-                                )
+                                ),
+                                dup_obs,
+                                call_id,
+                                idx_in_turn + 1,
                             )
-                            messages.append(
-                                {
-                                    "role": "tool",
-                                    "tool_call_id": call_id,
-                                    "content": dup_obs,
-                                }
-                            )
-                            turn_obs_chars += len(dup_obs)
                             continue
 
                         # 3. Pre-execution turn output budget guard (preserve valid JSON envelopes)
@@ -418,51 +415,40 @@ class BoundedAgentLoop[T: BaseModel]:
                                 },
                                 ensure_ascii=False,
                             )
-                            trace.append(
+                            turn_obs_chars += deliver(
                                 AgentTraceStep(
                                     step_index=step,
                                     tool_name=tool_name,
                                     ok=False,
                                     status_code="TURN_OUTPUT_BUDGET_EXCEEDED",
                                     truncated=True,
-                                )
+                                    reasons=("TURN_LIMIT",),
+                                ),
+                                cap_obs,
+                                call_id,
+                                idx_in_turn + 1,
                             )
-                            messages.append(
-                                {
-                                    "role": "tool",
-                                    "tool_call_id": call_id,
-                                    "content": cap_obs,
-                                }
-                            )
-                            turn_obs_chars += len(cap_obs)
                             continue
 
                         seen_readonly_calls.add(dedup_key)
                         try:
-                            outcome = readonly_handler(step, call_id, tool_name, args_dict)
+                            started = time.monotonic_ns()
+                            try:
+                                outcome = readonly_handler(step, call_id, tool_name, args_dict)
+                            finally:
+                                elapsed = time.monotonic_ns() - started
+                                readonly_ns += elapsed
                         except RedactionError:
                             raise
                         except BudgetExceededError as exc:
-                            return AgentLoopOutcome(
-                                payload=None,
-                                last_payload=last_payload,
-                                terminated_reason="BUDGET_EXCEEDED",
-                                trace=trace,
-                                verifier_rejected_once=verifier_rejected_once,
-                                verifier_data=last_verifier_data,
-                                verifier_failures=last_verifier_failures,
-                                pinned_endpoint_index=pinned_idx,
-                                trust_domain=active_domain,
-                                model_used=model_used,
-                                mixed_model=mixed_model,
-                                usage=_usage(),
-                                llm_ms=llm_ms,
-                                verifier_ms=verifier_ms,
-                                error_reason=redact_log_text(str(exc)) or "Budget exceeded",
+                            return finish(
+                                "BUDGET_EXCEEDED",
+                                redact_log_text(str(exc)) or "Budget exceeded",
+                                "BUDGET",
                             )
 
                         obs_json = outcome.observation_json
-                        step_trace = outcome.trace_step
+                        step_trace = replace(outcome.trace_step, elapsed_ms=elapsed // 1_000_000)
                         if (
                             turn_obs_chars + len(obs_json) + reserve_for_rest
                             > MAX_TURN_OBSERVATION_CHARS
@@ -479,34 +465,19 @@ class BoundedAgentLoop[T: BaseModel]:
                                 },
                                 ensure_ascii=False,
                             )
-                            step_trace = AgentTraceStep(
-                                step_index=step_trace.step_index,
-                                tool_name=step_trace.tool_name,
-                                ok=step_trace.ok,
+                            step_trace = replace(
+                                step_trace,
                                 status_code="TURN_OUTPUT_BUDGET_EXCEEDED",
-                                target_path=step_trace.target_path,
-                                line_range=step_trace.line_range,
-                                symbol=step_trace.symbol,
-                                item_count=step_trace.item_count,
                                 truncated=True,
-                                duplicate_suppressed=step_trace.duplicate_suppressed,
-                                elapsed_ms=step_trace.elapsed_ms,
+                                reasons=(*step_trace.reasons, "TURN_LIMIT"),
                             )
 
-                        trace.append(step_trace)
-                        messages.append(
-                            {
-                                "role": "tool",
-                                "tool_call_id": call_id,
-                                "content": obs_json,
-                            }
-                        )
-                        turn_obs_chars += len(obs_json)
+                        turn_obs_chars += deliver(step_trace, obs_json, call_id, idx_in_turn + 1)
                     continue
 
                 # Terminal tool turn
                 submit_call_id, _, submit_args = validated_calls[0]
-                t_sub = time.monotonic()
+                t_sub = time.monotonic_ns()
                 try:
                     parsed = cfg.terminal_schema.model_validate(submit_args)
                     clean_json = self.gateway.redact_json_text(parsed.model_dump_json())
@@ -524,7 +495,7 @@ class BoundedAgentLoop[T: BaseModel]:
                             ok=False,
                             status_code="INVALID_SCHEMA",
                             item_count=0,
-                            elapsed_ms=max(0, int((time.monotonic() - t_sub) * 1000)),
+                            elapsed_ms=(time.monotonic_ns() - t_sub) // 1_000_000,
                         )
                     )
                     if not is_last_step:
@@ -559,28 +530,12 @@ class BoundedAgentLoop[T: BaseModel]:
                         elapsed_ms=0,
                     )
                 )
-                return AgentLoopOutcome(
-                    payload=candidate,
-                    last_payload=candidate,
-                    terminated_reason="SUBMITTED",
-                    trace=trace,
-                    verifier_rejected_once=verifier_rejected_once,
-                    verifier_data=None,
-                    verifier_failures=[],
-                    pinned_endpoint_index=pinned_idx,
-                    trust_domain=active_domain,
-                    model_used=model_used,
-                    mixed_model=mixed_model,
-                    usage=_usage(),
-                    llm_ms=llm_ms,
-                    verifier_ms=verifier_ms,
-                    error_reason=None,
-                )
+                return finish("SUBMITTED", None, None)
 
-            t_vf = time.monotonic()
+            t_vf = time.monotonic_ns()
             ver_res = verifier_hook(candidate)
-            vf_elapsed = max(0, int((time.monotonic() - t_vf) * 1000))
-            verifier_ms += vf_elapsed
+            vf_elapsed = time.monotonic_ns() - t_vf
+            verifier_ns += vf_elapsed
             last_verifier_data = ver_res.data
             last_verifier_failures = list(ver_res.failures)
 
@@ -596,23 +551,7 @@ class BoundedAgentLoop[T: BaseModel]:
             )
 
             if ver_res.passed:
-                return AgentLoopOutcome(
-                    payload=candidate,
-                    last_payload=candidate,
-                    terminated_reason="SUBMITTED",
-                    trace=trace,
-                    verifier_rejected_once=verifier_rejected_once,
-                    verifier_data=ver_res.data,
-                    verifier_failures=[],
-                    pinned_endpoint_index=pinned_idx,
-                    trust_domain=active_domain,
-                    model_used=model_used,
-                    mixed_model=mixed_model,
-                    usage=_usage(),
-                    llm_ms=llm_ms,
-                    verifier_ms=verifier_ms,
-                    error_reason=None,
-                )
+                return finish("SUBMITTED", None, None)
 
             # Verification failed -> mark rejection and allow bounded repair retries
             verifier_rejected_once = True
@@ -648,36 +587,12 @@ class BoundedAgentLoop[T: BaseModel]:
                     )
                 continue
 
-            return AgentLoopOutcome(
-                payload=None,
-                last_payload=candidate,
-                terminated_reason="VERIFIER_FAILED",
-                trace=trace,
-                verifier_rejected_once=True,
-                verifier_data=ver_res.data,
-                verifier_failures=list(ver_res.failures),
-                pinned_endpoint_index=pinned_idx,
-                model_used=model_used,
-                mixed_model=mixed_model,
-                usage=_usage(),
-                llm_ms=llm_ms,
-                verifier_ms=verifier_ms,
-                error_reason="; ".join(ver_res.failures) or "Verification failed",
+            return finish(
+                "VERIFIER_FAILED", "; ".join(ver_res.failures) or "Verification failed", "VERIFIER"
             )
 
-        return AgentLoopOutcome(
-            payload=None,
-            last_payload=last_payload,
-            terminated_reason="MAX_STEPS_EXCEEDED",
-            trace=trace,
-            verifier_rejected_once=verifier_rejected_once,
-            verifier_data=last_verifier_data,
-            verifier_failures=last_verifier_failures,
-            pinned_endpoint_index=pinned_idx,
-            model_used=model_used,
-            mixed_model=mixed_model,
-            usage=_usage(),
-            llm_ms=llm_ms,
-            verifier_ms=verifier_ms,
-            error_reason=f"Exceeded max_steps ({cfg.max_steps}) without converged submission",
+        return finish(
+            "MAX_STEPS_EXCEEDED",
+            f"Exceeded max_steps ({cfg.max_steps}) without converged submission",
+            "MAX_STEPS",
         )
