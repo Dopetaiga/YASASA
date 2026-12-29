@@ -258,7 +258,7 @@ uv run yasasa audit /path/to/python-repo \
 ## 文档与架构导航
 
 - [docs/README.md](docs/README.md)：文档中心索引（仅导航；现行日常使用与验证以本 README 为准）
-- [docs/architecture.md](docs/architecture.md)：系统架构与 4 层权限隔离历史快照（Change 1–4 现状与 Change 5 规划）
+- [docs/architecture.md](docs/architecture.md)：系统架构（V3.0，截至 Change 9：含 Stage 0 `RECON` / `rule_overlay_v1`、双通道扫描、`loop_v3`、`verifier_v2`、`redaction_v3` 与 4 层权限隔离）
 - [docs/roadmap.md](docs/roadmap.md)：历史演进路线图（Change 1–7 已归档里程碑）
 - [docs/disclosure/README.md](docs/disclosure/README.md)：离线防御性披露审阅包指南（`package-disclosure`）
 - [docs/upstream-leads/yasa_issue_01_aiohttp_hang.md](docs/upstream-leads/yasa_issue_01_aiohttp_hang.md) / [docs/upstream-leads/yasa_issue_02_taintsource_hang.md](docs/upstream-leads/yasa_issue_02_taintsource_hang.md)：脱敏后的 YASA `0.2.30-inner-dev` 上游缺陷最小复现草稿

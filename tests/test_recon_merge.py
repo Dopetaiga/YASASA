@@ -114,10 +114,26 @@ def test_merge_is_order_independent_and_preserves_base_rules_bytes() -> None:
     assert m1.skipped_entrypoints == ("HTTP:deploy/docker/server.py:handle_fetch",)
     assert m1.bundle.merged_rules[0]["entrypoints"] == []
 
-    # Opt-in entrypoints merge works when explicitly requested
+    # Opt-in entrypoints merge emits YASA's verified {attribute, filePath, functionName} schema
     m_ep = merge_rule_overlay(base, ov1, include_entrypoints=True)
     assert m_ep.skipped_entrypoints == ()
-    assert len(m_ep.bundle.merged_rules[0]["entrypoints"]) == 1
+    assert m_ep.bundle.merged_rules[0]["entrypoints"] == [
+        {
+            "attribute": "HTTP",
+            "filePath": "/deploy/docker/server.py",
+            "functionName": "handle_fetch",
+        }
+    ]
+
+    # Unscoped overlay source normalizes empty scopeFile/scopeFunc to YASA's "all"
+    src_entries = m1.bundle.merged_rules[0]["sources"]["TaintSource"]
+    assert src_entries == [
+        {
+            "path": "ctx.tool_args",
+            "scopeFile": "all",
+            "scopeFunc": "all",
+        }
+    ]
 
     # Merged JSON contains httpx.AsyncClient.get, custom source, and sanitizer
     sinks = m1.bundle.merged_rules[0]["sinks"]["FuncCallTaintSink"]
@@ -128,3 +144,62 @@ def test_merge_is_order_independent_and_preserves_base_rules_bytes() -> None:
     # Base files completely untouched!
     assert _sha256_file(py_rule_path) == py_before
     assert _sha256_file(js_rule_path) == js_before
+
+
+def test_scopefile_normalization_for_global_and_scoped_sources() -> None:
+    base = load_rule_bundle(["artifacts/rules/python_mvp_cwe.json"], base_dir=REPO_ROOT)
+    overlay = RuleOverlay(
+        language="python",
+        checker_ids=["taint_flow_python_input"],
+        repo_fingerprint="b" * 64,
+        base_rule_bundle_hash=base.manifest.rule_bundle_hash,
+        sources=[
+            OverlaySourceRule(
+                path="arguments",
+                scope_file="deploy/docker/mcp_bridge.py",
+                scope_func="call_tool",
+                rationale="Scoped MCP tool arguments parameter",
+                anchor_file="deploy/docker/mcp_bridge.py",
+                anchor_line=157,
+                anchor_symbol_or_quote="arguments",
+            ),
+            OverlaySourceRule(
+                path="req.body",
+                scope_file="all",
+                scope_func="",
+                rationale="Explicit global all scope source",
+                anchor_file="deploy/docker/server.py",
+                anchor_line=12,
+                anchor_symbol_or_quote="req.body",
+            ),
+            OverlaySourceRule(
+                path="req.query",
+                scope_file="",
+                scope_func="",
+                rationale="Default empty scope normalizes to all",
+                anchor_file="deploy/docker/server.py",
+                anchor_line=15,
+                anchor_symbol_or_quote="req.query",
+            ),
+        ],
+    )
+    merged = merge_rule_overlay(base, overlay)
+    by_path = {
+        entry["path"]: entry for entry in merged.bundle.merged_rules[0]["sources"]["TaintSource"]
+    }
+    assert by_path["arguments"] == {
+        "path": "arguments",
+        "scopeFile": "/deploy/docker/mcp_bridge.py",
+        "scopeFunc": "call_tool",
+    }
+    assert by_path["req.body"] == {
+        "path": "req.body",
+        "scopeFile": "all",
+        "scopeFunc": "all",
+    }
+    assert by_path["req.query"] == {
+        "path": "req.query",
+        "scopeFile": "all",
+        "scopeFunc": "all",
+    }
+    assert all(not entry["scopeFile"].startswith(("/home/", "/tmp/")) for entry in by_path.values())

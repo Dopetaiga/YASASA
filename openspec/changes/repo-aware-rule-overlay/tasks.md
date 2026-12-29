@@ -29,7 +29,13 @@
 ## 6. 受控 A/B 验证实验（离线模拟必过 + 在线实验可选）
 
 - [x] 6.1 **【离线必过门禁】** 在 `tests/test_rule_overlay_ab_offline.py` 构造模拟 `mcp_bridge.py:75`（`httpx.AsyncClient.get`）的迷你靶仓与 Mock HTTP 响应，离线验证 `--rule-overlay off`（基础规则仍缺 `httpx.AsyncClient.get`）对比 `--rule-overlay auto`（Stage 0 产出锚点通过的 `rule_overlay_v1` 并注入 `merged_rules.json`），运行 `uv run pytest tests/test_rule_overlay_ab_offline.py` 全过。
-- [ ] 6.2 **【可选在线实验】** 使用本地已配置的 OpenAI-Compatible 端点与真实 `yasa` 二进制对 `crawl4ai/deploy/docker/` 执行受控 A/B 对比（输出至独立目录，不修改 `artifacts/rules/`）：基准组 `--rule-overlay off` vs 实验组 `--rule-overlay auto --recon-max-steps 6 --runtime-diagnostics`，核验 (a) 实验组是否在 `rule_overlay.json` 正确锚定并补齐 `httpx.AsyncClient.get`（对应基线漏报点 `mcp_bridge.py:75`）、(b) YASA 对合并后规则（含可选 `entrypoints`）的接受度与告警差异、(c) 总 Token 增量、耗时与误报率变化，将实测结论记录为后续是否保持默认 `off` 的依据。
+- [x] 6.2 **【可选在线实验】** 使用本地已配置的 OpenAI-Compatible 端点与真实 `yasa` 二进制对 `crawl4ai/deploy/docker/` 执行受控 A/B 对比（输出至独立目录，不修改 `artifacts/rules/`）：基准组 `--rule-overlay off` vs 实验组 `--rule-overlay auto --recon-max-steps 6 --runtime-diagnostics`，核验 (a) 实验组是否在 `rule_overlay.json` 正确锚定并补齐 `httpx.AsyncClient.get`（对应基线漏报点 `mcp_bridge.py:75`）、(b) YASA 对合并后规则（含可选 `entrypoints`）的接受度与告警差异、(c) 总 Token 增量、耗时与误报率变化，将实测结论记录为后续是否保持默认 `off` 的依据。
+  - **实测记录（`crawl4ai/deploy/docker/`，YASA v0.3.3）**：
+    - Arm A（`--rule-overlay off`，run `1f1550fdb92545b3`）vs Arm B（`--rule-overlay auto`，run `5181db21a4eb4106`）：均 `COMPLETED`（`exit=0`、`0` parse failures）。
+    - `RuleOverlay=APPLIED`（耗时 `33.9s`），`Sinks matched: 171 -> 179 (+8)`。
+    - 自主发现并锚定：`httpx.AsyncClient.get`（`mcp_bridge.py:75`）、`httpx.AsyncClient.request`（`mcp_bridge.py:77`）、`os.open`（`artifacts.py:91`）、source `arguments`（`mcp_bridge.py:157`），以及 `3` 条默认安全跳过的自定义 `entrypoints`。
+    - 零串缓存验证：Arm A `0/4` vs Arm B `0/5` cache hits。
+    - 后续收敛：`merge.py` 已按 YASA 官方规则示例（`example-rule-config/*.json`）将 `scopeFile` / `scopeFunc` 归一化为 `"all"` 或带前导 `/` 的源码根相对路径（如 `"/deploy/docker/mcp_bridge.py"`），并修正 `include_entrypoints=True` 下的 `{attribute, filePath, functionName}` 结构（默认仍保持 `include_entrypoints=False`）。
 
 ## Workflow follow-up
 

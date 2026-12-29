@@ -1,6 +1,6 @@
-# yasasa 系统架构与安全边界规范（V2.0）
+# yasasa 系统架构与安全边界规范（V3.0）
 
-> **历史范围说明**：本文档记录 Change 1（`mvp-static-audit-core`）至 Change 4（`multilang-jsts-and-python-hardening`）的阶段性实现现状，并保留 Change 5 目标架构规划快照。Change 6–7 及 `report-outcomes-and-offline-workflow` 之后的现行 CLI 用法、分运行输出目录、本地反馈/汇总与离线测试入口请以根 [README.md](../README.md) 为准。
+> **版本范围说明**：本文档反映截至 **Change 9（`repo-aware-rule-overlay`）** 的现行系统架构与安全边界。现行日常 CLI 用法、分运行输出目录、本地反馈/汇总与离线测试入口请同时参阅根 [README.md](../README.md)。
 
 ---
 
@@ -22,50 +22,108 @@
 
 ## 2. 五层分层架构与模块依赖法则
 
-### 2.1 当前真实五层架构图（Change 1–4 现状）
+### 2.1 当前真实架构图（截至 Change 9）
+
+```mermaid
+flowchart TB
+    subgraph CORE["Immutable Core (src/yasasa/) — 零运行时自修改"]
+        direction TB
+        INIT["INIT<br/>language profile + StagingView"]
+        RECON["RECON [opt-in: --rule-overlay auto]<br/>BoundedRepoReconAgent (Stage 0)<br/>allowlisted manifests + RuleOverlayVerifier"]
+        SCAN["SCAN (0 Token)<br/>Ch A: YASA v0.3.3 (+ sharding)<br/>Ch B: deterministic_sink_fallback"]
+        SLICE["SLICE (0 Token)<br/>ast_slicer.py / jsts_lexer.py<br/>max 12k chars / 120 lines"]
+        PF["PRE_FILTER (fast tier LLM)<br/>opt-out via --skip-prefilter"]
+        CRITIC["CRITIC (strong tier LLM)<br/>BoundedAgentLoop (loop_v3)<br/>5 readonly tools + opt-in FastCodeLocator"]
+        VERIFY["VERIFY_EVIDENCE (0 Token)<br/>EvidenceVerifier (verifier_v2)"]
+        REPORT["REPORT<br/>audit_report.{json,md,html}<br/>+ opt-in runtime_diagnostics.json<br/>+ opt-in rule_overlay.json"]
+
+        INIT -->|"--rule-overlay auto (non-offline)"| RECON
+        INIT -->|"default off / --offline"| SCAN
+        RECON -->|"merged RuleBundle / FALLBACK_BASE"| SCAN
+        SCAN --> SLICE --> PF --> CRITIC --> VERIFY --> REPORT
+    end
+
+    subgraph GUARDS["Shared Immutable Guardrails"]
+        direction LR
+        SANDBOX["StagingFileSandbox<br/>dir_fd + O_NOFOLLOW + fstat<br/>model_access_v2 / tools_v3"]
+        BUDGET["BudgetTracker<br/>atomic reserve/settle"]
+        REDACT["redaction_v3<br/>Fail-Closed Redactor"]
+        CACHE["SQLite GatewayCache<br/>rule_overlay_hash + strict<br/>line_range round-trip"]
+    end
+
+    subgraph ARTIFACTS["Artifacts Layer"]
+        direction LR
+        SCHEMAS["artifacts/schemas/<br/>6 Frozen Schemas (SHA-256 locked)"]
+        BASE_RULES["artifacts/rules/<br/>Immutable Base Rules<br/>python_mvp_cwe.json / js_ts_mvp_cwe.json"]
+        PLAYBOOKS["artifacts/playbooks/<br/>prefilter_v1 / critic_v1 / recon_v1"]
+        EPHEMERAL["Ephemeral Run-Scoped<br/>rule_overlay.json (rule_overlay_v1)<br/>runtime_diagnostics.json (1.0)"]
+    end
+
+    RECON -.-> SANDBOX
+    RECON -.-> BUDGET
+    RECON -.-> REDACT
+    RECON -.-> CACHE
+    RECON -.->|"validated delta"| EPHEMERAL
+    CRITIC -.-> SANDBOX
+    CRITIC -.-> BUDGET
+    CRITIC -.-> REDACT
+    CRITIC -.-> CACHE
+    PF -.-> BUDGET
+    PF -.-> CACHE
+    VERIFY -.-> SANDBOX
+    SCAN -.->|"read-only"| BASE_RULES
+    RECON -.->|"read-only"| PLAYBOOKS
+    REPORT -.->|"atomic publish before audit_report.json"| EPHEMERAL
+    REPORT -.->|"conform"| SCHEMAS
+```
 
 ```text
 +======================================================================================+
 | Layer 5: CLI 与自包含交付层                                                           |
-|   cli.py (doctor / audit / eval / evolve)                                            |
-|   report/{__init__,_view,_markdown,_sanitize,_advisory,report.html}                  |
-|   eval/{reporting,svg_charts,templates/*.html}                                       |
+|   cli.py (doctor / audit / eval / evolve / feedback / stats / package-disclosure)    |
+|   report/{__init__,_view,_markdown,_sanitize,_advisory,_disclosure,report.html}      |
+|   runtime_diagnostics.py (opt-in 1.0) | eval/{reporting,svg_charts,templates/*.html} |
 +======================================================================================+
                                          |
                                          v
 +======================================================================================+
 | Layer 4: 编排内核 (Immutable Core)                                                    |
-|   [在线审计流] pipeline/{state_machine,agent_critic,verifier,schemas}.py              |
-|   [离线评测流] eval/{config,models,dataset,baselines,scorer}.py                       |
-|   [受控进化流] rsi/{engine,attribution,patcher,gatekeeper}.py                         |
+|   [Stage 0 侦察] recon/{schemas,manifest,verifier,merge,agent}.py (opt-in)           |
+|   [在线审计流]   pipeline/{state_machine,agent_critic,verifier,schemas}.py            |
+|   [通用循环]     agent/{loop,types}.py (BoundedAgentLoop loop_v3)                    |
+|   [离线评测流]   eval/{config,models,dataset,baselines,scorer}.py                     |
+|   [受控进化流]   rsi/{engine,attribution,patcher,agent_patcher,gatekeeper}.py         |
 +======================================================================================+
                                          |
                                          v
 +======================================================================================+
 | Layer 3: 确定性源码分析与只读沙箱层 (0 Token)                                         |
 |   languages.py (Python / JS&TS Profile + 确定性语言自动检测)                           |
-|   runner/{staging,executor,sharding,normalizer}.py                                   |
-|     - 物理隔离临时副本 + model_access_v2 四层白名单                                   |
+|   runner/{staging,executor,sharding,sink_fallback,normalizer}.py                     |
+|     - 物理隔离临时副本 + model_access_v2 白名单 + Ch B deterministic_sink_fallback     |
 |     - Linux PR_SET_PDEATHSIG(SIGKILL) 防孤儿 + 最小 env 白名单 + 子目录分片           |
 |   slicer/ast_slicer.py + jsts_lexer.py (Python AST / 纯 Python JS&TS 词法大括号切片)  |
-|   tools/{sandbox,code_tools}.py (固定 dir_fd + O_NOFOLLOW + 4 只读取证工具 tools_v2)  |
+|   tools/{sandbox,code_tools,fast_locator,runtime_memory}.py                          |
+|     - 固定 dir_fd + O_NOFOLLOW + 5 只读取证工具 tools_v3 + opt-in FastCodeLocator     |
 +======================================================================================+
                                          |
                                          v
 +======================================================================================+
 | Layer 2: 分层模型网关、预算与防泄漏层                                                 |
-|   gateway/{client,budget,cache,redaction,errors}.py                                  |
+|   gateway/{client,budget,cache,redaction,errors}.py + security/redaction.py          |
 |     - fast/strong 分层路由 + 退避降级 + 非环回外发显式授权 + 离线传输层硬禁网          |
-|     - BudgetTracker 原子预留结算 + SQLite 幂等缓存 + Fail-Closed 脱敏 redaction_v2    |
+|     - BudgetTracker 原子预留结算 + SQLite GatewayCache (rule_overlay_hash &          |
+|       strict line_range round-trip) + Fail-Closed 统一脱敏 redaction_v3              |
 +======================================================================================+
                                          |
                                          v
 +======================================================================================+
-| Layer 1: 基础契约与版本化可变资产层                                                   |
-|   config.py + artifacts.py + models/{contracts,hashing}.py                           |
-|   artifacts/rules/{python_mvp_cwe.json, js_ts_mvp_cwe.json}                          |
-|   artifacts/playbooks/{prefilter_v1.md, critic_v1.md}                                |
-|   artifacts/schemas/{audit_report_v1.0,v1.1,eval_report_v1.0,evolution_report_v1.0}  |
+| Layer 1: 基础契约与版本化/运行期资产层                                                |
+|   config.py + artifacts.py + models/{contracts,hashing}.py + recon/schemas.py (leaf) |
+|   artifacts/rules/{python_mvp_cwe.json, js_ts_mvp_cwe.json} (immutable base)         |
+|   artifacts/playbooks/{prefilter_v1.md, critic_v1.md, recon_v1.md}                   |
+|   artifacts/schemas/ (6 Frozen Schemas: audit 1.0/1.1/1.2, eval 1.0/1.1, evo 1.0)    |
+|   Ephemeral: <output>/<run_id>/{rule_overlay.json, runtime_diagnostics.json}         |
 +======================================================================================+
 ```
 
@@ -99,9 +157,9 @@
 
 ---
 
-## 4. 核心执行流 A：在线多语言静态审计（`yasa-agent audit`）
+## 4. 核心执行流 A：在线多语言静态审计（`yasasa audit`）
 
-入口：[state_machine.py](../src/yasa_agent/pipeline/state_machine.py)
+入口：[state_machine.py](../src/yasasa/pipeline/state_machine.py)
 
 ```text
 [Stage 1: INIT & STAGING]
@@ -110,12 +168,18 @@
     └── JS / TS    -> rules/js_ts_mvp_cwe.json   | checker: taint_flow_js_input     | 零 uast4py 依赖
   创建物理隔离 StagingView + model_accessible_files (model_access_v2) + 校验 output_dir/cache_path 在目标仓外
        │
+       ├── (--rule-overlay auto & non-offline) ──► [Stage 0: RECON (opt-in, max 6 steps)]
+       │                                             BoundedRepoReconAgent (loop_v3) + read_project_manifest
+       │                                             RuleOverlayVerifier (±2 行锚点验真) + RULE_RECON 缓存复验
+       │                                             ├── APPLIED / CACHE_HIT -> 规范合并生成 effective RuleBundle
+       │                                             │   (scopeFile='all'|'/rel/path', rule_overlay_hash 注入缓存键)
+       │                                             └── FALLBACK_BASE / EMPTY -> 安全回退基础规则包
+       │                                                 (RedactionError 始终 Fail-Closed 穿透中止)
        ▼
 [Stage 2: DETERMINISTIC SCAN (0 Token)]
-  ├── 普通模式: YasaPythonRunner.run_scan() (最小 env + 临时 cwd + 进程组超时 + PR_SET_PDEATHSIG)
-  └── 分片模式 (--shard-by-subdir): runner/sharding.py
-        按一级源码目录 / Monorepo packages/*/apps/* 逐片隔离运行 YASA
-        单分片超时/崩溃 -> 记 PARTIAL 与分片警告，继续其余分片 -> 按 finding_id 合并去重
+  ├── Channel A: YasaPythonRunner.run_scan() (YASA v0.3.3, 最小 env + 临时 cwd + 进程组超时 + PR_SET_PDEATHSIG)
+  │              可选 --shard-by-subdir 按一级目录/子包隔离分片并合并去重
+  └── Channel B: deterministic_sink_fallback (--sink-fallback timeout_only|auto|always|off)
   SARIF 归一化 (normalizer.py): 补齐 default_checker_id，提取 parse_failures 显式披露覆盖缺口
        │
        ▼
@@ -127,25 +191,29 @@
        │
        ▼
 [Stage 4: FAST PRE-FILTER (fast 层 LLM, 可 --skip-prefilter)]
-  SQLite 幂等缓存查重 -> 过滤铁证误报（如常量字典白名单）-> 拦截条目记 FALSE_POSITIVE
+  SQLite GatewayCache 查重 (非空 overlay 纳入 rule_overlay_hash) -> 过滤铁证误报 -> 记 FALSE_POSITIVE
        │
        ▼
 [Stage 5: BOUNDED CRITIC AGENT (strong 层 LLM, --audit-mode agent | single_shot)]
-  agent_critic.py (默认 max_steps=5，标准 OpenAI tools 协议，受 BudgetTracker 原子约束):
-    - 可调 4 个受控只读工具: read_file_lines / read_symbol_definition / find_references / list_repo_files
-      (JS/TS 支持静态 function/class/const/export 与相对路径 ./ ../ 导入解析，含 TS ESM .js -> .ts)
-    - 协议校验: 每轮 <= 3 次调用、唯一 ID、严禁混用只读工具与 submit_verdict
+  BoundedAgentLoop (loop_v3, 默认 critic_max_steps=8, 受 BudgetTracker 原子约束):
+    - 5 项只读工具 (tools_v3): read_file_lines / read_symbol_definition / find_references /
+                               list_repo_files / search_code
+    - 可选分层定位: FastCodeLocator (locate_code_context, depth=1, 同信任域 fast 端点)
+    - SQLite GatewayCache 严格 line_range tuple 往返 + 命中后重新验真
     - 终止工具 submit_verdict(CriticResponse) -> 触发 Stage 6 硬验真，失败时至多 1 次结构化修复重审
        │
        ▼
-[Stage 6: EVIDENCE VERIFIER (0 Token 硬验真)]
-  pipeline/verifier.py 通过同一 StagingFileSandbox 逐条核对 file_path / start_line..end_line / symbol_or_quote
+[Stage 6: EVIDENCE VERIFIER (0 Token 硬验真, verifier_v2)]
+  pipeline/verifier.py 通过同一 StagingFileSandbox (dir_fd + O_NOFOLLOW) 逐条核对源码锚点
   未通过 -> 强制降级 NEEDS_REVIEW_UNVERIFIED（绝不放行 HIGH_CONFIDENCE）
        │
        ▼
-[Stage 7: REPORT & OPTIONAL ADVISORY]
-  统一递归脱敏 -> 导出 audit_report.json (schema 1.1) + audit_report.md + audit_report.html (零外链自包含)
-  若显式开启 --emit-advisories -> 仅对验真通过且无历史幻觉拒绝的高置信条目导出 advisories/<finding_id>.md
+[Stage 7: REPORT & OPTIONAL ARTIFACTS]
+  统一 redaction_v3 递归脱敏 -> 原子写出展示文件 (md / html)
+    ├── 可选 --runtime-diagnostics -> 原子发布 runtime_diagnostics.json (1.0)
+    ├── 可选非空 overlay 生效       -> 原子发布 rule_overlay.json (rule_overlay_v1)
+    ├── 最后原子发布顶层 audit_report.json (1.2, 6 份冻结 Schema 零字节改动)
+    └── 可选 --emit-advisories     -> 仅对验真通过且无历史幻觉拒绝的高置信条目导出 advisories/<id>.md
 ```
 
 ---

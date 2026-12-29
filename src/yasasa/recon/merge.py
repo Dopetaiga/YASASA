@@ -30,6 +30,28 @@ def _canonical_rule_list(rules: list[Any]) -> list[dict[str, Any]]:
     return _dedup_and_sort(dumped)
 
 
+def _normalize_scope_file(raw: str) -> str:
+    """Normalize overlay scopeFile/filePath to YASA format ('all' or '/rel/posix/path')."""
+    cleaned = raw.strip()
+    if not cleaned or cleaned == "all":
+        return "all"
+    if (
+        "\x00" in cleaned
+        or "\\" in cleaned
+        or ":" in cleaned
+        or cleaned.startswith("/")
+        or any(part in {"", ".", ".."} for part in cleaned.split("/"))
+    ):
+        raise ValueError("scopeFile/filePath must be a relative POSIX path or 'all'")
+    return f"/{cleaned}"
+
+
+def _normalize_scope_func(raw: str) -> str:
+    """Normalize overlay scopeFunc to YASA format ('all' or function identifier)."""
+    cleaned = raw.strip()
+    return "all" if not cleaned else cleaned
+
+
 def compute_rule_overlay_hash(overlay: RuleOverlay) -> str:
     """Compute order-independent semantic SHA-256 hash of a validated rule_overlay_v1.
 
@@ -106,8 +128,8 @@ def merge_rule_overlay(
             group.append(
                 {
                     "path": src.path,
-                    "scopeFile": src.scope_file,
-                    "scopeFunc": src.scope_func,
+                    "scopeFile": _normalize_scope_file(src.scope_file),
+                    "scopeFunc": _normalize_scope_func(src.scope_func),
                 }
             )
 
@@ -127,16 +149,17 @@ def merge_rule_overlay(
             group = san_sec.setdefault(san.yasa_kind, [])
             group.append({"fsig": san.fsig})
 
-    # Custom entrypoints schema is unverified across YASA builds unless explicitly opted in.
+    # Keep custom entrypoints opt-in by default; when enabled, emit YASA's verified schema
+    # ({attribute, filePath (source-root-relative '/...'), functionName}).
     for ep in overlay.entrypoints:
         if include_entrypoints:
             for bucket in target_buckets:
                 ep_sec = bucket.setdefault("entrypoints", [])
                 ep_sec.append(
                     {
-                        "kind": ep.kind,
-                        "filePath": ep.file_path,
-                        "funcName": ep.func_name,
+                        "attribute": ep.kind,
+                        "filePath": _normalize_scope_file(ep.file_path),
+                        "functionName": ep.func_name,
                     }
                 )
         else:
