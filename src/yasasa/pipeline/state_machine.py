@@ -649,6 +649,7 @@ class AuditPipeline:
                 if any(rel.lower().endswith(ext) for ext in profile.source_extensions)
             )
             budget_exhausted = bool(gateway is not None and gateway.budget.budget_tripped)
+            redacted_before = gateway.redaction_stats() if gateway is not None else (0, 0)
             bundle_hash = (
                 scan_result.rule_manifest or effective_rule_bundle.manifest
             ).rule_bundle_hash
@@ -875,7 +876,10 @@ class AuditPipeline:
                         root_dir=staging.staging_dir,
                         allowed_files=allowed_files,
                         require_non_empty=(cr_resp.data.status == "HIGH_CONFIDENCE"),
-                        redact_text=gateway.redact_text,
+                        redact_text=lambda s: gateway.redact_text(s, track_stats=False),
+                        redact_file_text=lambda s, fp: gateway.redact_text(
+                            s, file_path=fp, track_stats=False
+                        ),
                     )
                     stub_failures = check_verdict_substance(
                         cr_resp.data.falsification_summary,
@@ -998,9 +1002,9 @@ class AuditPipeline:
             )
             stage_timings["REPORT"] = _elapsed_ms(t_rep)
             telemetry = telemetry.model_copy(update={"stage_timings_ms": stage_timings})
-            gw_redacted_lines, gw_redacted_files = (
-                gateway.redaction_stats() if gateway is not None else (0, 0)
-            )
+            gw_redacted_after = gateway.redaction_stats() if gateway is not None else (0, 0)
+            gw_redacted_lines = max(0, gw_redacted_after[0] - redacted_before[0])
+            gw_redacted_files = max(0, gw_redacted_after[1] - redacted_before[1])
             self.last_visibility_metrics = VisibilityMetrics(
                 staging_excluded_source_files=excluded_source_files,
                 tool_empty_result_counts=empty_tool_counts,

@@ -161,6 +161,9 @@ def test_model_accessible_whitelist_excludes_sensitive_hidden_dir_symlinks_and_o
     (repo / "docker-compose.prod.yml").write_text("services: {}\n", encoding="utf-8")
     (repo / "docker-compose.local.yml").write_text("services: {}\n", encoding="utf-8")
     (repo / "next.config.prod.js").write_text("module.exports = {}\n", encoding="utf-8")
+    (repo / "next.config.env").write_text("KEY=1\n", encoding="utf-8")
+    (repo / "next.config.staging").write_text("KEY=2\n", encoding="utf-8")
+    (repo / "vite.config.env").write_text("KEY=3\n", encoding="utf-8")
     (repo / "vite.config.local.ts").write_text("export default {}\n", encoding="utf-8")
     (repo / "app" / "huge.py").write_text("a" * (MODEL_ACCESS_MAX_BYTES + 10), encoding="utf-8")
 
@@ -205,8 +208,11 @@ def test_model_accessible_whitelist_excludes_sensitive_hidden_dir_symlinks_and_o
         )
         assert staging.model_excluded_reasons["docker-compose.prod.yml"] == "sensitive_filename"
         assert staging.model_excluded_reasons["docker-compose.local.yml"] == "sensitive_filename"
-        assert staging.model_excluded_reasons["next.config.prod.js"] == "sensitive_filename"
-        assert staging.model_excluded_reasons["vite.config.local.ts"] == "sensitive_filename"
+        assert staging.model_excluded_reasons["next.config.prod.js"] == "non_python_file"
+        assert staging.model_excluded_reasons["next.config.env"] == "non_python_file"
+        assert staging.model_excluded_reasons["next.config.staging"] == "non_python_file"
+        assert staging.model_excluded_reasons["vite.config.env"] == "non_python_file"
+        assert staging.model_excluded_reasons["vite.config.local.ts"] == "non_python_file"
         assert staging.model_excluded_reasons["app/huge.py"] == "exceeds_size_limit"
 
     link_out = tmp_path / "out_link"

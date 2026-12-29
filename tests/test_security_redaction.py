@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import httpx
 import pytest
 from pydantic import BaseModel
@@ -45,6 +47,7 @@ def test_redaction_v4_reexports_and_strongest_regex_union() -> None:
         ("secret: abc123", "abc123"),
         ("db_password = xyz", "xyz"),
         ("client_secret: superval", "superval"),
+        ("aws-secret-access-key: supersecret123", "supersecret123"),
         ("auth_passwd = p@ss99", "p@ss99"),
         ("session_token: tokval88", "tokval88"),
         ("signing_key = signval77", "signval77"),
@@ -59,6 +62,141 @@ def test_redaction_v4_reexports_and_strongest_regex_union() -> None:
         assert contains_credential_pattern(raw), f"pattern missed {raw!r}"
         assert contains_unredacted_credential(raw), f"recheck missed {raw!r}"
         assert not contains_unredacted_credential(cleaned), f"false positive on {cleaned!r}"
+
+
+@pytest.mark.parametrize(
+    ("raw", "secret"),
+    [
+        # P0-1: unquoted YAML/TOML values containing brackets, parens, commas, semicolons
+        ("secret: my[weird]secret", "my[weird]secret"),
+        ("secret: my(paren)secret", "my(paren)secret"),
+        ("secret: foo,bar", "foo,bar"),
+        ("secret: foo;bar", "foo;bar"),
+        # P0-2: prefixed string literals without interpolation (lower & upper)
+        ('secret = r"raw_secret_123"', "raw_secret_123"),
+        ("secret = b'byte_secret_123'", "byte_secret_123"),
+        ('secret = R"upper_raw_123"', "upper_raw_123"),
+        ("secret = B'upper_byte_123'", "upper_byte_123"),
+        ('secret = f"static_fstring_123"', "static_fstring_123"),
+        ('secret = F"upper_static_123"', "upper_static_123"),
+        # P0-2: numeric literals on non-exempt secret keys
+        ("password = 12345678", "12345678"),
+        ("db_password: 12345678", "12345678"),
+        ("key_id: 1234567890123456", "1234567890123456"),
+        ("access_key_id: 1234567890123456", "1234567890123456"),
+        ("api_secret: 42", "42"),
+        # P0-2: env fallback string literals
+        ('password = os.environ.get("PW", "hardcoded_default_123")', "hardcoded_default_123"),
+        ('password = os.getenv("PW", "hardcoded_default_123")', "hardcoded_default_123"),
+        ('password = os.environ.get("PW") or "hardcoded_default_123"', "hardcoded_default_123"),
+        ('const pw = process.env.PW || "hardcoded_default_123";', "hardcoded_default_123"),
+        # P0-2: tightened env reference checks
+        ("secret = os.environ.fake_secret123", "fake_secret123"),
+        ("secret = getenv(real_secret)", "real_secret"),
+        # P0-2: YAML colon with call-like value must NOT be skipped as function call
+        ("secret: myfunc(real_secret)", "myfunc(real_secret)"),
+    ],
+)
+def test_p0_1_and_p0_2_literal_bypasses_and_roundtrip(raw: str, secret: str) -> None:
+    assert contains_unredacted_credential(raw), f"missed {raw!r}"
+    cleaned = Redactor(()).text(raw)
+    assert secret not in cleaned, f"{secret!r} leaked in {cleaned!r}"
+    assert REDACTED_TOKEN in cleaned
+    assert not contains_unredacted_credential(cleaned), f"roundtrip failed on {cleaned!r}"
+
+
+def test_p0_1_redacted_terminators_preserve_delimiters() -> None:
+    cases = [
+        "secret: [REDACTED], other: 1",
+        "secret: [REDACTED]; other: 1",
+        "secret: [REDACTED]:",
+        "func(secret=[REDACTED])",
+    ]
+    for safe in cases:
+        assert Redactor(()).text(safe) == safe
+        assert not contains_unredacted_credential(safe)
+    for dirty in ("secret: [REDACTED]suffix", "secret: [REDACTED]extra, next: 1"):
+        assert contains_unredacted_credential(dirty)
+        cleaned = Redactor(()).text(dirty)
+        assert "suffix" not in cleaned and "extra" not in cleaned
+        assert not contains_unredacted_credential(cleaned)
+
+
+def test_p0_3_preserves_newlines_dict_keys_prose_and_code_refs() -> None:
+    # Bare English prose word 'authorization' must not be redacted or drop newlines
+    prose = "Ensure authorization checks are enforced.\nValidate token expiry.\n"
+    assert Redactor(()).text(prose) == prose
+    assert not contains_unredacted_credential(prose)
+
+    # Header dict / env / ref lines must keep quotes, keys, and newlines intact
+    py_lines = "\n".join(
+        [
+            'headers = {"Authorization": f"Bearer {token}"}',
+            'api_key = os.environ["OPENAI_API_KEY"]',
+            'headers = {"x-api-key": api_key}',
+            "token = header_value",
+            "secret = self._secret",
+            "access_token = reqToken",
+            "client_secret: Optional[str]",
+            "token_obj: AccessToken",
+            "signing_key: RSAPrivateKey",
+            "key_id: KeyId",
+            "if token:",
+            "    return pass_through",
+            "elif secret:",
+            "    raise ValueError('bad')",
+            "secret = f'prefix_{dynamic_val}'",
+            "secret = helper.load_value(cfg)",
+            "return secret",
+        ]
+    )
+    out = Redactor(()).text(py_lines, file_path="app/auth.py")
+    assert out == py_lines
+    assert len(out.splitlines()) == len(py_lines.splitlines())
+    assert not contains_unredacted_credential(out, file_path="app/auth.py")
+
+
+def test_p1_4_json_text_redacts_secret_keyed_values_and_escapes() -> None:
+    redactor = Redactor(())
+    for raw_json, leaked in (
+        ('{"secret": "abc123"}', "abc123"),
+        ('{"secret": "my\\"val"}', "my"),
+        ('{"db_password": 12345678}', "12345678"),
+        ('{"aws-secret-access-key": "supersecret99"}', "supersecret99"),
+        ('{"key_id": 1234567890123456}', "1234567890123456"),
+    ):
+        cleaned = redactor.json_text(raw_json)
+        decoded = json.loads(cleaned)
+        val = next(iter(decoded.values()))
+        assert val == REDACTED_TOKEN, f"expected [REDACTED] for {raw_json}, got {cleaned}"
+        assert leaked not in cleaned
+
+    # Safe JSON keys / env refs / exempt numeric keys stay untouched
+    safe_json = (
+        '{"primary_key":"user_id","max_tokens":4096,'
+        '"password":"os.environ[\\"PW\\"]","token":"[REDACTED]"}'
+    )
+    assert redactor.json_text(safe_json) == safe_json
+
+
+def test_fastmcp_server_auth_zero_drops_and_zero_roundtrip_failures() -> None:
+    from pathlib import Path
+
+    root = Path("/home/dopetaiga/.yasa-cache/oss_targets/fastmcp/fastmcp_slim/fastmcp/server/auth")
+    if not root.is_dir():
+        pytest.skip("fastmcp/server/auth fixture not present on this host")
+    files = sorted(root.rglob("*.py"))
+    assert len(files) >= 39
+    redactor = Redactor(())
+    for fp in files:
+        rel = str(fp.relative_to(root))
+        raw = fp.read_text(encoding="utf-8", errors="replace")
+        out_fp = redactor.text(raw, file_path=rel)
+        assert len(out_fp.splitlines()) == len(raw.splitlines()), f"line drop in {rel}"
+        assert not contains_unredacted_credential(out_fp, file_path=rel), f"rt fail (fp) in {rel}"
+        out_no_fp = redactor.text(raw)
+        assert len(out_no_fp.splitlines()) == len(raw.splitlines()), f"line drop (nofp) in {rel}"
+        assert not contains_unredacted_credential(out_no_fp), f"rt fail (nofp) in {rel}"
 
 
 @pytest.mark.parametrize(
@@ -98,7 +236,6 @@ def test_recheck_ignores_placeholders_and_prose(safe: str) -> None:
         "db_secret: false",
         "password: null",
         "db_pass: None",
-        "api_secret: 42",
         "mirror_key: str",
         "if user_token == expected_token:",
         "if secret:\n    load()",
@@ -176,14 +313,18 @@ def test_redaction_tracking_counts_lines_and_files() -> None:
     assert redactor.redacted_lines_count == 0
     assert redactor.redacted_files_count == 0
 
-    redactor.text("secret: abc\nok = 1\ndb_password = xyz\n", file_path="app/token.py")
+    redactor.text("secret: abc\nok = 1\ndb_password = xyz\n", file_path="app/config.yaml")
     assert redactor.redacted_lines_count == 2
     assert redactor.redacted_files_count == 1
 
     # Same file redacted again adds lines but does not double-count file
-    redactor.text("key_id: k123\n", file_path="app/token.py")
+    redactor.text("key_id: k123\n", file_path="app/config.yaml")
     assert redactor.redacted_lines_count == 3
     assert redactor.redacted_files_count == 1
+    assert redactor.stats() == (3, 1)
+
+    # track_stats=False leaves counters unchanged
+    redactor.text("secret: skip_stat\n", file_path="app/other.yaml", track_stats=False)
     assert redactor.stats() == (3, 1)
 
 
@@ -257,7 +398,7 @@ def test_redaction_error_is_terminating_no_fallback_or_retry(tmp_path) -> None:
         sleep=lambda _: None,
     ) as gw:
 
-        def boom(_text: str, *, file_path: str | None = None) -> str:
+        def boom(_text: str, *, file_path: str | None = None, track_stats: bool = True) -> str:
             raise RedactionError("simulated redaction failure")
 
         gw._redact.text = boom  # type: ignore[method-assign]

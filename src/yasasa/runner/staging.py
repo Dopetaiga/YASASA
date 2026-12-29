@@ -72,13 +72,21 @@ _ALLOWED_CONFIG_EXACT_BASENAMES: frozenset[str] = frozenset(
         "tsconfig.json",
         "pyproject.toml",
         "setup.cfg",
+        "next.config.js",
+        "next.config.mjs",
+        "next.config.cjs",
+        "next.config.ts",
+        "next.config.mts",
+        "next.config.cts",
+        "vite.config.js",
+        "vite.config.mjs",
+        "vite.config.cjs",
+        "vite.config.ts",
+        "vite.config.mts",
+        "vite.config.cts",
     }
 )
-_ALLOWED_CONFIG_GLOB_PATTERNS: tuple[str, ...] = (
-    "next.config.*",
-    "vite.config.*",
-    "docker-compose*.yml",
-)
+_ALLOWED_CONFIG_GLOB_PATTERNS: tuple[str, ...] = ("docker-compose*.yml",)
 
 
 def is_sensitive_basename(name: str, *, include_config_patterns: bool = False) -> bool:

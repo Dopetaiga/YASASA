@@ -201,8 +201,14 @@ class TieredModelGateway:
     def offline(self) -> bool:
         return self._offline
 
-    def redact_text(self, text: str, *, file_path: str | None = None) -> str:
-        return self._redact.text(text, file_path=file_path)
+    def redact_text(
+        self,
+        text: str,
+        *,
+        file_path: str | None = None,
+        track_stats: bool = True,
+    ) -> str:
+        return self._redact.text(text, file_path=file_path, track_stats=track_stats)
 
     def redaction_stats(self) -> tuple[int, int]:
         """Return (redacted_lines_count, redacted_files_count) recorded by gateway redactor."""

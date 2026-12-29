@@ -176,7 +176,10 @@ class BoundedCriticAgent:
             root_dir=sandbox.staging_dir,
             allowed_files=sandbox.accessible_files,
             require_non_empty=(response.status == "HIGH_CONFIDENCE"),
-            redact_text=self.gateway.redact_text,
+            redact_text=lambda s: self.gateway.redact_text(s, track_stats=False),
+            redact_file_text=lambda s, fp: self.gateway.redact_text(
+                s, file_path=fp, track_stats=False
+            ),
         )
 
     def _locator_active(self) -> bool:
@@ -436,7 +439,10 @@ class BoundedCriticAgent:
 
         # 2. Delegate multi-step tool loop to immutable BoundedAgentLoop[CriticResponse]
         dispatcher = ToolDispatcher(
-            sandbox, redact_text=self.gateway.redact_text, deduplicate=False
+            sandbox,
+            redact_text=self.gateway.redact_text,
+            redact_file_text=lambda s, fp: self.gateway.redact_text(s, file_path=fp),
+            deduplicate=False,
         )
         dispatcher_ref = dispatcher
         fast_locator = (
@@ -572,11 +578,23 @@ class BoundedCriticAgent:
                     ),
                 )
 
-            repair_msg = (
-                "Revise your citations using ONLY exact paths, 1-based line ranges, "
-                "and raw source symbols/quotes (without L0001: prefixes) from authorized "
-                "source files you observed, or downgrade status."
-            )
+            if ver_res.hollow_redacted and not ver_res.hallucination_rejected:
+                repair_msg = (
+                    "Your cited quote became hollow after redaction (< 8 effective chars left "
+                    "besides [REDACTED]). Cite a broader unredacted surrounding line or multi-line "
+                    "context from authorized files, or downgrade status to NEEDS_REVIEW_UNVERIFIED."
+                )
+            else:
+                repair_msg = (
+                    "Revise your citations using ONLY exact paths, 1-based line ranges, "
+                    "and raw source symbols/quotes (without L0001: prefixes) from authorized "
+                    "source files you observed, or downgrade status."
+                )
+                if ver_res.hollow_redacted:
+                    repair_msg += (
+                        " For redacted lines, cite broader unredacted surrounding context "
+                        "(>= 8 effective chars outside [REDACTED])."
+                    )
             if stub_failures:
                 repair_msg += (
                     " Also replace any placeholder text in falsification_summary and "

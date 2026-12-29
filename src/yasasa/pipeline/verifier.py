@@ -155,11 +155,11 @@ class EvidenceVerifier:
             return bool(norm_target and norm_target in norm_haystack)
 
         if _contains(raw_window):
-            if _is_hollow_redacted_quote(target):
-                return False, True
             return True, False
 
         # Retry against redacted window view only when redaction actually changed the window.
+        # Hollow-evidence guard applies ONLY on this redacted-view branch so literal [REDACTED]
+        # comments in unredacted source files are never falsely downgraded.
         # RedactionError propagates Fail-Closed immediately.
         redacted_window = redact_text(raw_window)
         if redacted_window != raw_window and _contains(redacted_window):
@@ -177,6 +177,7 @@ class EvidenceVerifier:
         allowed_files: Collection[str] | None = None,
         require_non_empty: bool = False,
         redact_text: Callable[[str], str] | None = None,
+        redact_file_text: Callable[[str, str], str] | None = None,
     ) -> VerificationResult:
         """Deterministically check all citations against real (or redacted-view) source files."""
         if not citations:
@@ -223,26 +224,33 @@ class EvidenceVerifier:
             total_lines = len(lines)
 
             if citation.start_line > total_lines or citation.end_line > total_lines:
+                safe_path = active_redact(citation.file_path)
                 failures.append(
                     f"citation[{idx}]: line range {citation.start_line}-{citation.end_line} "
-                    f"exceeds file '{citation.file_path}' length ({total_lines} lines)"
+                    f"exceeds file '{safe_path}' length ({total_lines} lines)"
                 )
                 verified_list.append(citation.model_copy(update={"verified": False}))
                 has_non_hollow_failure = True
                 continue
 
+            window_redact = (
+                (lambda s, fp=norm_path: redact_file_text(s, fp))
+                if redact_file_text is not None
+                else active_redact
+            )
             matched, is_hollow = self._check_window(
                 lines,
                 citation.start_line,
                 citation.end_line,
                 citation.symbol_or_quote,
-                redact_text=active_redact,
+                redact_text=window_redact,
             )
             if is_hollow:
                 hollow_redacted = True
+                safe_path = active_redact(citation.file_path)
                 failures.append(
                     f"citation[{idx}]: hollow redacted evidence in "
-                    f"{citation.file_path}:{citation.start_line}-{citation.end_line} "
+                    f"{safe_path}:{citation.start_line}-{citation.end_line} "
                     f"(< {HOLLOW_REDACTED_MIN_CHARS} effective chars remaining after stripping "
                     f"{REDACTED_TOKEN})"
                 )
@@ -251,9 +259,10 @@ class EvidenceVerifier:
 
             if not matched:
                 safe_quote = active_redact(citation.symbol_or_quote)
+                safe_path = active_redact(citation.file_path)
                 failures.append(
                     f"citation[{idx}]: symbol/quote '{safe_quote}' not found "
-                    f"within {citation.file_path}:{citation.start_line}-{citation.end_line} "
+                    f"within {safe_path}:{citation.start_line}-{citation.end_line} "
                     f"(±{self.line_tolerance} lines)"
                 )
                 verified_list.append(citation.model_copy(update={"verified": False}))

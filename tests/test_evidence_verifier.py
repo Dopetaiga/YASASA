@@ -221,6 +221,53 @@ def test_hollow_redacted_evidence_only_triggers_when_quote_has_redacted_token(
     assert "hollow redacted evidence" in hollow_res.failures[0]
 
 
+def test_p1_6_unredacted_literal_redacted_marker_not_downgraded(tmp_path: Path) -> None:
+    (tmp_path / "app").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "app" / "notes.py").write_text("# note: [REDACTED]\n", encoding="utf-8")
+    verifier = EvidenceVerifier(line_tolerance=2)
+
+    res = verifier.verify(
+        [
+            EvidenceCitation(
+                file_path="app/notes.py",
+                start_line=1,
+                end_line=1,
+                symbol_or_quote="[REDACTED]",
+                reason="Literal marker in source",
+            )
+        ],
+        root_dir=tmp_path,
+        allowed_files={"app/notes.py"},
+    )
+    assert res.passed is True
+    assert res.hollow_redacted is False
+    assert res.citations[0].verified is True
+
+
+def test_p2_failure_messages_redact_file_path(tmp_path: Path) -> None:
+    (tmp_path / "app").mkdir(parents=True, exist_ok=True)
+    secret_name = "app/sk-secretpath12345.py"
+    (tmp_path / secret_name).write_text("x = 1\n", encoding="utf-8")
+    verifier = EvidenceVerifier(line_tolerance=2)
+
+    res = verifier.verify(
+        [
+            EvidenceCitation(
+                file_path=secret_name,
+                start_line=1,
+                end_line=50,
+                symbol_or_quote="x = 1",
+                reason="Out of range",
+            )
+        ],
+        root_dir=tmp_path,
+        allowed_files={secret_name},
+    )
+    assert res.passed is False
+    assert "sk-secretpath12345" not in res.failures[0]
+    assert "[REDACTED]" in res.failures[0]
+
+
 def test_verifier_redacts_failure_quotes_and_propagates_redaction_error(tmp_path: Path) -> None:
     import pytest
 

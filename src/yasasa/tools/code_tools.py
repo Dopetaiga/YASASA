@@ -477,10 +477,12 @@ class ToolDispatcher:
         sandbox: StagingFileSandbox,
         *,
         redact_text: Callable[[str], str] | None = None,
+        redact_file_text: Callable[[str, str], str] | None = None,
         deduplicate: bool = True,
     ) -> None:
         self.sandbox = sandbox
         self._redact = redact_text or (lambda text: text)
+        self._redact_file = redact_file_text
         self._deduplicate = deduplicate
         self._seen_calls: set[tuple[str, str]] = set()
         self.empty_result_counts: dict[str, int] = {}
@@ -571,7 +573,11 @@ class ToolDispatcher:
             if isinstance(value, list):
                 return [clean(item, active_file) for item in value]
             if isinstance(value, str):
-                cleaned = self._redact(value)
+                cleaned = (
+                    self._redact_file(value, active_file)
+                    if self._redact_file is not None and active_file
+                    else self._redact(value)
+                )
                 if cleaned != value and active_file:
                     self.redacted_files.add(active_file)
                 return cleaned
