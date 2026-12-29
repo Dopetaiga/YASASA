@@ -105,6 +105,187 @@ def test_p0_1_and_p0_2_literal_bypasses_and_roundtrip(raw: str, secret: str) -> 
     assert not contains_unredacted_credential(cleaned), f"roundtrip failed on {cleaned!r}"
 
 
+@pytest.mark.parametrize("fp", ("app.py", "app.ts", "config.yaml", None))
+@pytest.mark.parametrize(
+    ("raw", "secret", "must_keep"),
+    [
+        ('password = os.environ.get("PW", "default123")', "default123", "PW"),
+        ('password = os.environ.get("PW", default="secret123")', "secret123", "PW"),
+        (
+            'password = os.environ.get(\n    "PW", "multiline_default_123"\n)',
+            "multiline_default_123",
+            "PW",
+        ),
+        ('def f(password=os.environ.get("PW", "def123")):', "def123", "PW"),
+        (
+            'const k = process.env["API_KEY"] || "js_bracket_default_123";',
+            "js_bracket_default_123",
+            "API_KEY",
+        ),
+        (
+            'const k = process.env?.API_KEY ?? "js_optchain_default_123";',
+            "js_optchain_default_123",
+            "API_KEY",
+        ),
+        ("const k = process.env.API_KEY || `bt_default_123`;", "bt_default_123", "API_KEY"),
+        ("secret: ${ENV_VAR:-hardcoded_default_123}", "hardcoded_default_123", "ENV_VAR"),
+        ("password = os.getenv(MY_VAR)", "MY_VAR", None),
+        ("X-API-Key: sk_live_51abc1234567890", "sk_live_51abc1234567890", None),
+        ("aws-secret-access-key: supersecret123", "supersecret123", None),
+        ("db_pass: p@ss#word", "p@ss#word", None),
+        ("db_pass: p@ss}word", "p@ss}word", None),
+        ("const secret = `template with spaces 123`;", "template with spaces 123", None),
+        ('secret = u"unicode_secret_123"', "unicode_secret_123", None),
+        ('secret = """\nmy_multiline_secret_123\n"""', "my_multiline_secret_123", None),
+    ],
+)
+def test_recheck_p0_p1_fixes_roundtrip_all_modes(
+    fp: str | None, raw: str, secret: str, must_keep: str | None
+) -> None:
+    assert contains_unredacted_credential(raw, file_path=fp), f"missed ({fp}) {raw!r}"
+    out = Redactor(()).text(raw, file_path=fp)
+    assert secret not in out, f"{secret!r} leaked ({fp}) in {out!r}"
+    if must_keep:
+        assert must_keep in out, f"{must_keep!r} corrupted ({fp}) in {out!r}"
+    assert REDACTED_TOKEN in out
+    assert not contains_unredacted_credential(out, file_path=fp), f"rt fail ({fp}): {out!r}"
+
+
+def test_p2_env_name_exclusions_and_code_structural_literals() -> None:
+    redactor = Redactor(())
+    for safe in (
+        'cwd = os.getenv("PWD", "/tmp")',
+        'tt = os.getenv("TOKEN_TYPE", "Bearer")',
+        'mt = os.getenv("MAX_TOKENS", "4096")',
+        "const secret = `prefix_${dynamic_val}`;",
+        "secret: ${ENV_VAR}",
+    ):
+        assert redactor.text(safe, file_path="app.py") == safe
+        assert not contains_unredacted_credential(safe, file_path="app.py")
+
+    for structural in ("secret: [a, b]", 'secret: {"a": "b"}'):
+        assert redactor.text(structural, file_path="app.py") == structural
+        assert not contains_unredacted_credential(structural, file_path="app.py")
+
+    # Secret list values and ${ENV:-default} in JSON
+    assert json.loads(redactor.json_text('{"secret": ["val1", "val2", true, null]}')) == {
+        "secret": [REDACTED_TOKEN, REDACTED_TOKEN, True, None]
+    }
+    assert json.loads(redactor.json_text('{"secret": "${ENV_VAR:-hardcoded_default_123}"}')) == {
+        "secret": "${ENV_VAR:-[REDACTED]}"
+    }
+    assert json.loads(redactor.json_text('{"secret": ["os.environ[\\"PW\\"]", "lit_secret"]}')) == {
+        "secret": ['os.environ["PW"]', REDACTED_TOKEN]
+    }
+
+
+def test_tool_dispatcher_to_gateway_redact_messages_end_to_end(tmp_path) -> None:
+    from yasasa.tools import StagingFileSandbox, ToolDispatcher
+
+    (tmp_path / "app").mkdir(parents=True)
+    auth_file = tmp_path / "app" / "auth.py"
+    auth_file.write_text(
+        "\n".join(
+            [
+                "token = header_value",
+                "client_secret: Optional[str] = None",
+                'headers = {"x-api-key": api_key}',
+                'password = "real_secret_value_123"',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    sandbox = StagingFileSandbox(tmp_path, {"app/auth.py"})
+    settings = Settings(
+        fast=[Endpoint(base_url="http://127.0.0.1:3425/v1", model="m")],
+        cache_path=tmp_path / "cache.db",
+    )
+    with TieredModelGateway(settings, offline=True) as gw:
+        dispatcher = ToolDispatcher(
+            sandbox,
+            redact_text=gw.redact_text,
+            redact_file_text=lambda s, fp: gw.redact_text(s, file_path=fp),
+            deduplicate=False,
+        )
+        out_read = dispatcher.execute_readonly(
+            step_index=1,
+            tool_call_id="c1",
+            tool_name="read_file_lines",
+            arguments={"file_path": "app/auth.py", "start_line": 1, "end_line": 4},
+        )
+        stats_after_turn1 = gw.redaction_stats()
+        assert "app/auth.py" in dispatcher.redacted_files
+        assert "real_secret_value_123" not in out_read.observation_json
+
+        # Re-sending tool message through _redact_messages preserves code refs & does not inflate
+        msgs = [{"role": "tool", "content": out_read.observation_json}]
+        red1 = gw._redact_messages(msgs)
+        red2 = gw._redact_messages(msgs)
+        assert red1 == red2
+        assert gw.redaction_stats() == stats_after_turn1
+        payload = json.loads(red1[0]["content"])
+        assert "token = header_value" in payload["content"]
+        assert "client_secret: Optional[str] = None" in payload["content"]
+        assert 'headers = {"x-api-key": api_key}' in payload["content"]
+        assert "real_secret_value_123" not in payload["content"]
+
+        # Bypassing ToolDispatcher: real secret in tool JSON is STILL redacted
+        bypass = gw._redact_messages(
+            [
+                {
+                    "role": "tool",
+                    "content": json.dumps(
+                        {"file_path": "app/auth.py", "content": 'password = "s3cr3t"'}
+                    ),
+                },
+                {"role": "tool", "content": json.dumps({"secret": "abc123"})},
+            ]
+        )
+        assert "s3cr3t" not in bypass[0]["content"]
+        assert "abc123" not in bypass[1]["content"]
+
+        # search_code and find_references preserve code refs and track redacted_files
+        disp2 = ToolDispatcher(
+            sandbox,
+            redact_text=gw.redact_text,
+            redact_file_text=lambda s, fp: gw.redact_text(s, file_path=fp),
+            deduplicate=False,
+        )
+        sc_ok = disp2.execute_readonly(
+            step_index=1,
+            tool_call_id="sc1",
+            tool_name="search_code",
+            arguments={"query": "header_value"},
+        )
+        assert "token = header_value" in sc_ok.observation_json
+        assert "app/auth.py" not in disp2.redacted_files
+
+        sc_sec = disp2.execute_readonly(
+            step_index=2,
+            tool_call_id="sc2",
+            tool_name="search_code",
+            arguments={"query": "password"},
+        )
+        assert "real_secret_value_123" not in sc_sec.observation_json
+        assert "app/auth.py" in disp2.redacted_files
+
+        disp3 = ToolDispatcher(
+            sandbox,
+            redact_text=gw.redact_text,
+            redact_file_text=lambda s, fp: gw.redact_text(s, file_path=fp),
+            deduplicate=False,
+        )
+        fr_sec = disp3.execute_readonly(
+            step_index=1,
+            tool_call_id="fr1",
+            tool_name="find_references",
+            arguments={"symbol": "password"},
+        )
+        assert "real_secret_value_123" not in fr_sec.observation_json
+        assert "app/auth.py" in disp3.redacted_files
+
+
 def test_p0_1_redacted_terminators_preserve_delimiters() -> None:
     cases = [
         "secret: [REDACTED], other: 1",

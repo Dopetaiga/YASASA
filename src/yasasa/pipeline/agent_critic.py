@@ -221,7 +221,10 @@ class BoundedCriticAgent:
         tool_names_sorted = sorted(str(t.get("function", {}).get("name", "")) for t in tools_all)
         hash_parts: list[Any] = [
             [
-                {"role": m["role"], "content": self.gateway.redact_text(m["content"])}
+                {
+                    "role": m["role"],
+                    "content": self.gateway.redact_text(m["content"], track_stats=False),
+                }
                 for m in initial_messages
             ],
             layout,

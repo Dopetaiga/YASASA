@@ -560,6 +560,16 @@ class ToolDispatcher:
         except SandboxAccessError:
             return None
 
+    def _redact_line(self, text: str, rel_path: str) -> str:
+        cleaned = (
+            self._redact_file(text, rel_path)
+            if self._redact_file is not None
+            else self._redact(text)
+        )
+        if cleaned != text:
+            self.redacted_files.add(rel_path)
+        return cleaned
+
     def _encode(
         self, payload: dict[str, Any], reasons: list[str], *, source_file: str | None = None
     ) -> str:
@@ -1023,7 +1033,7 @@ class ToolDispatcher:
             scanned_bytes += nbytes
             for idx, line in enumerate(text.splitlines(), start=1):
                 if pattern.search(line):
-                    snippet = self._redact(line.strip())
+                    snippet = self._redact_line(line.strip(), rel)
                     if len(snippet) > 160:
                         reasons.append("CHAR_LIMIT")
                     hits.append({"file_path": rel, "line": idx, "snippet": snippet[:160]})
@@ -1086,7 +1096,7 @@ class ToolDispatcher:
             for idx, line in enumerate(text.splitlines(), start=1):
                 haystack = line if case_sensitive else line.lower()
                 if needle in haystack:
-                    snippet = self._redact(line.strip())
+                    snippet = self._redact_line(line.strip(), rel)
                     if len(snippet) > MAX_SEARCH_SNIPPET_CHARS:
                         reasons.append("CHAR_LIMIT")
                     hits.append(

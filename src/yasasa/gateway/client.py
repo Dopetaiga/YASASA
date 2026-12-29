@@ -236,11 +236,12 @@ class TieredModelGateway:
         redacted: Messages = []
         for msg in messages:
             cleaned: dict[str, Any] = {}
+            is_tool = msg.get("role") == "tool"
             for k, v in msg.items():
                 if isinstance(v, str):
                     cleaned[k] = (
-                        self._redact.json_text(v)
-                        if k == "content" and msg.get("role") == "tool"
+                        self._redact.json_text(v, track_stats=False)
+                        if k == "content" and is_tool
                         else self._redact.text(v)
                     )
                 elif k == "tool_calls" and isinstance(v, list):

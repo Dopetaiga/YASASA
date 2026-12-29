@@ -315,6 +315,7 @@ class FastCodeLocator:
         dispatcher = ToolDispatcher(
             self.sandbox,
             redact_text=self.gateway.redact_text,
+            redact_file_text=lambda s, fp: self.gateway.redact_text(s, file_path=fp),
             deduplicate=False,
         )
         touched_files: set[str] = set()

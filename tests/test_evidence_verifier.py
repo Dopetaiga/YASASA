@@ -268,6 +268,34 @@ def test_p2_failure_messages_redact_file_path(tmp_path: Path) -> None:
     assert "[REDACTED]" in res.failures[0]
 
 
+def test_p2_sandbox_access_error_redacted_in_verifier_failure(tmp_path: Path, monkeypatch) -> None:
+    from yasasa.pipeline import verifier as verifier_mod
+    from yasasa.tools.sandbox import SandboxAccessError
+
+    verifier = EvidenceVerifier(line_tolerance=2)
+
+    def _fail(*_args, **_kwargs):
+        raise SandboxAccessError("DENIED_POLICY", "blocked sk-leak999999")
+
+    monkeypatch.setattr(verifier_mod, "safe_read_file_bytes", _fail)
+    res = verifier.verify(
+        [
+            EvidenceCitation(
+                file_path="app/a.py",
+                start_line=1,
+                end_line=1,
+                symbol_or_quote="x = 1",
+                reason="Triggers SandboxAccessError",
+            )
+        ],
+        root_dir=tmp_path,
+        allowed_files={"app/a.py"},
+    )
+    assert res.passed is False
+    assert "sk-leak999999" not in res.failures[0]
+    assert "[REDACTED]" in res.failures[0]
+
+
 def test_verifier_redacts_failure_quotes_and_propagates_redaction_error(tmp_path: Path) -> None:
     import pytest
 

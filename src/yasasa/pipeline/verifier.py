@@ -215,7 +215,7 @@ class EvidenceVerifier:
                     )
                     file_cache[norm_path] = raw.decode("utf-8", errors="replace").splitlines()
             except SandboxAccessError as exc:
-                failures.append(f"citation[{idx}]: {exc.status_code}: {exc}")
+                failures.append(f"citation[{idx}]: {exc.status_code}: {active_redact(str(exc))}")
                 verified_list.append(citation.model_copy(update={"verified": False}))
                 has_non_hollow_failure = True
                 continue

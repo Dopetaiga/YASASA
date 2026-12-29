@@ -53,24 +53,51 @@ _PEM_BLOCK = re.compile(
 )
 _PEM_HEADER = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----", re.IGNORECASE)
 
-# Prefixed and plain single-line string literals (handles r/b/f/rb/br/rf/fr case-insensitively).
-_PREFIXED_STRING_SRC = r"""[rRbBfF]{1,2}"(?:\\.|[^"\\\r\n])*"|[rRbBfF]{1,2}'(?:\\.|[^'\\\r\n])*'"""
+# String literals: triple-quoted (for secret assignments), prefixed (r/b/f/u), plain, and backtick.
+_TRIPLE_STRING_SRC = (
+    r'[rRbBfFuU]{0,2}(?:"{3}(?:(?!"{3})[\s\S])*?"{3}|\'{3}(?:(?!\'{3})[\s\S])*?\'{3})'
+)
+_PREFIXED_STRING_SRC = (
+    r"""[rRbBfFuU]{1,2}"(?:\\.|[^"\\\r\n])*"|[rRbBfFuU]{1,2}'(?:\\.|[^'\\\r\n])*'"""
+)
 _PLAIN_STRING_SRC = r""""(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'"""
-_STRING_LITERAL_SRC = rf"""(?:{_PREFIXED_STRING_SRC}|{_PLAIN_STRING_SRC})"""
+_BACKTICK_STRING_SRC = r"""`(?:\\.|[^`\\])*`"""
+_STRING_LITERAL_SRC = rf"""(?:{_PREFIXED_STRING_SRC}|{_PLAIN_STRING_SRC}|{_BACKTICK_STRING_SRC})"""
+_SECRET_ASSIGN_STRING_SRC = rf"""(?:{_TRIPLE_STRING_SRC}|{_STRING_LITERAL_SRC})"""
 
-# Strict env-lookup expressions (never matches os.environ.fake_secret123 or getenv(real_secret)).
+# Strict env-lookup expressions (1-arg OR already-redacted 2-arg with optional default= / ws).
+# Never matches os.environ.fake_secret123 or getenv(real_secret).
+_REDACTED_FALLBACK_ARG_SRC = (
+    r"""(?:default\s*=\s*)?"""
+    r"""(?:[rRbBfFuU]{0,2}"\[REDACTED\]"|[rRbBfFuU]{0,2}'\[REDACTED\]'|`\[REDACTED\]`)"""
+)
 _STRICT_ENV_CALL_SRC = (
     r"""(?:os\.environ\[[^\]\r\n]+\]"""
-    r"""|os\.environ\.get\([ \t]*(?:"[^"\r\n]+"|'[^'\r\n]+')[ \t]*\)"""
-    r"""|(?:os\.)?getenv\([ \t]*(?:"[^"\r\n]+"|'[^'\r\n]+')[ \t]*\))"""
+    r"""|(?:os\.environ\.get|(?:os\.)?getenv)\(\s*(?:"[^"\r\n]+"|'[^'\r\n]+')"""
+    rf"""(?:\s*,\s*{_REDACTED_FALLBACK_ARG_SRC})?\s*\))"""
+)
+_JS_ENV_ACCESS_SRC = (
+    r"""(?:process|import\.meta)\.env"""
+    r"""(?:\?\.\[(?:"[^"\r\n]+"|'[^'\r\n]+')\]"""
+    r"""|\[(?:"[^"\r\n]+"|'[^'\r\n]+')\]"""
+    r"""|\?\.[A-Za-z_][A-Za-z0-9_]*"""
+    r"""|\.[A-Za-z_][A-Za-z0-9_]*)"""
 )
 
 # Value alternatives shared by _ASSIGNMENT and _SECRET_LITERAL_ASSIGN (identical terminators!).
 _SHARED_VALUE_SRC = (
     rf"""(?:{_STRICT_ENV_CALL_SRC}"""
+    rf"""|{_JS_ENV_ACCESS_SRC}"""
     r"""|\$\{[^}\r\n]+\}"""
     rf"""|{_STRING_LITERAL_SRC}"""
-    r"""|[^\s#}]+)"""
+    r"""|[^\s]+)"""
+)
+_SECRET_VALUE_SRC = (
+    rf"""(?:{_STRICT_ENV_CALL_SRC}"""
+    rf"""|{_JS_ENV_ACCESS_SRC}"""
+    r"""|\$\{[^}\r\n]+\}"""
+    rf"""|{_SECRET_ASSIGN_STRING_SRC}"""
+    r"""|[^\s]+)"""
 )
 
 # Handles quoted values, auth schemes, env lookups, and horizontal whitespace ONLY.
@@ -89,9 +116,15 @@ _BEARER = re.compile(
     re.IGNORECASE,
 )
 
-# Matches sk- tokens >= 5 chars (covers short test sentinels like sk-first) plus major prefixes.
+# Matches major token prefixes including Stripe-style sk_live_ / sk_test_.
 _KNOWN_TOKEN_PREFIX = re.compile(
-    r"(?<![A-Za-z0-9_])(?:sk-[A-Za-z0-9_-]{5,}|ghp_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16})",
+    r"(?<![A-Za-z0-9_])(?:"
+    r"sk_(?:live|test)_[A-Za-z0-9_-]{5,}"
+    r"|sk-[A-Za-z0-9_-]{5,}"
+    r"|ghp_[A-Za-z0-9]{16,}"
+    r"|AIza[0-9A-Za-z_-]{20,}"
+    r"|AKIA[0-9A-Z]{16}"
+    r")",
     re.IGNORECASE,
 )
 
@@ -101,58 +134,67 @@ _SECRET_KEY_NAME = (
 )
 _SECRET_KEY_FULL_RE = re.compile(rf"^{_SECRET_KEY_NAME}$", re.IGNORECASE)
 
-# Secret-like env var names for standalone fallback checks without LHS secret key name.
+# Secret-like env var names for standalone fallback checks (explicitly excludes PWD / TOKEN_TYPE /
+# MAX_TOKENS / TOKEN_COUNT / ACCESS_TOKEN_TTL).
 _SECRET_ENV_NAME_RE = re.compile(
-    r"(?:SECRET|PASSWORD|PASSWD|PASS|PWD|PW|TOKEN|API[-_]?KEY|ACCESS[-_]?KEY|PRIVATE[-_]?KEY|KEY[-_]?ID)",
+    r"(?:SECRET|PASSWORD|PASSWD|(?<![A-Za-z0-9])PASS(?![A-Za-z0-9])"
+    r"|(?<![A-Za-z0-9])PW(?![A-Za-z0-9])"
+    r"|(?<![A-Za-z0-9])TOKEN(?![A-Za-z0-9])|_TOKEN\b|TOKEN_"
+    r"|API[-_]?KEY|ACCESS[-_]?KEY|PRIVATE[-_]?KEY|KEY[-_]?ID)",
     re.IGNORECASE,
 )
 
-# Hardcoded fallback string literals in env lookups:
-#   os.environ.get("PW", "default")
-#   os.getenv("PW", "default")
-#   os.environ.get("PW") or "default"
-#   process.env.PW || "default"
-#   process.env.PW ?? "default"
+# Hardcoded fallback string literals in env lookups (supports default=, multiline parens, JS ?./[],
+# backtick literals, and || / ?? / or operators).
 _ENV_FALLBACK_RE = re.compile(
     r"""(?P<prefix>"""
-    r"""(?:os\.environ\.get|(?:os\.)?getenv)\([ \t]*"""
-    r"""(?P<env_q>["'])(?P<env_name_call>[^"'\r\n]+)(?P=env_q)[ \t]*,[ \t]*"""
-    r"""|(?:(?:os\.environ\.get|(?:os\.)?getenv)\([ \t]*"""
-    r"""(?P<env_q2>["'])(?P<env_name_or>[^"'\r\n]+)(?P=env_q2)[ \t]*\)"""
-    r"""|os\.environ\[[ \t]*"""
-    r"""(?P<env_q3>["'])(?P<env_name_idx>[^"'\r\n]+)(?P=env_q3)[ \t]*\])[ \t]+or[ \t]+"""
-    r"""|(?:process|import\.meta)\.env\."""
-    r"""(?P<env_name_js>[A-Za-z_][A-Za-z0-9_]*)[ \t]*(?:\|\||\?\?)[ \t]*"""
+    r"""(?:os\.environ\.get|(?:os\.)?getenv)\(\s*"""
+    r"""(?P<env_q>["'])(?P<env_name_call>[^"'\r\n]+)(?P=env_q)\s*,\s*(?:default\s*=\s*)?"""
+    r"""|(?:(?:os\.environ\.get|(?:os\.)?getenv)\(\s*"""
+    r"""(?P<env_q2>["'])(?P<env_name_or>[^"'\r\n]+)(?P=env_q2)\s*\)"""
+    r"""|os\.environ\[\s*"""
+    r"""(?P<env_q3>["'])(?P<env_name_idx>[^"'\r\n]+)(?P=env_q3)\s*\])[ \t]+or[ \t]+"""
+    r"""|(?:process|import\.meta)\.env"""
+    r"""(?:\?\.\[(?P<env_q4>["'])(?P<env_name_js_ob>[^"'\r\n]+)(?P=env_q4)\]"""
+    r"""|\[(?P<env_q5>["'])(?P<env_name_js_b>[^"'\r\n]+)(?P=env_q5)\]"""
+    r"""|\?\.(?P<env_name_js_opt>[A-Za-z_][A-Za-z0-9_]*)"""
+    r"""|\.(?P<env_name_js>[A-Za-z_][A-Za-z0-9_]*))"""
+    r"""[ \t]*(?:\|\||\?\?)[ \t]*"""
     rf""")(?P<value>{_STRING_LITERAL_SRC})""",
     re.IGNORECASE,
 )
 
-# Matches quoted and unquoted YAML/TOML/code assignments for secret-bearing key names.
+# Matches quoted, triple-quoted, backtick, and unquoted YAML/TOML/code secret assignments.
 # Uses horizontal whitespace [ \t]* only to prevent eating newlines or matching block headers.
 _SECRET_LITERAL_ASSIGN = re.compile(
     rf"""(?<![A-Za-z0-9_-])(?P<prefix>(?P<quote_k>["']?)"""
     rf"""(?P<key>{_SECRET_KEY_NAME})(?P=quote_k)[ \t]*"""
     r"""(?P<sep>(?<!:):(?!:)|(?<![!<>=])=(?!=))[ \t]*)"""
-    rf"""(?P<value>{_SHARED_VALUE_SRC})""",
+    rf"""(?P<value>{_SECRET_VALUE_SRC})""",
     re.IGNORECASE,
 )
 
 _BARE_BOOL_OR_NULL_RE = re.compile(r"^(?:true|false|null|none|nil)$", re.IGNORECASE)
-_INTERPOLATION_ONLY_RE = re.compile(r"^\$\{[^}\r\n]+\}$")
+_INTERPOLATION_ONLY_RE = re.compile(r"^\$\{[A-Za-z_][A-Za-z0-9_.]*\}$")
+_INTERPOLATION_WITH_DEFAULT_RE = re.compile(
+    r"^(?P<head>\$\{[A-Za-z_][A-Za-z0-9_.]*(?::-|:=|-))(?P<default>[^}\r\n]+)(?P<tail>\})$"
+)
 _STRICT_ENV_REF_RE = re.compile(
     r"^(?:"
-    r"os\.environ\[[^\]\r\n]+\]"
-    r"|os\.environ\.get\([ \t]*(?:\"[^\"\r\n]+\"|'[^'\r\n]+')[ \t]*\)"
-    r"|(?:os\.)?getenv\([ \t]*(?:\"[^\"\r\n]+\"|'[^'\r\n]+')[ \t]*\)"
-    r"|process\.env\.[A-Za-z_][A-Za-z0-9_]*"
-    r"|import\.meta\.env\.[A-Za-z_][A-Za-z0-9_]*"
-    r"|\$\{[^}\r\n]+\}"
+    rf"{_STRICT_ENV_CALL_SRC}"
+    rf"|{_JS_ENV_ACCESS_SRC}"
+    r"|\$\{[A-Za-z_][A-Za-z0-9_.]*\}"
+    r"|\$\{[A-Za-z_][A-Za-z0-9_.]*(?::-|:=|-)\[REDACTED\]\}"
     r"|\$[A-Za-z_][A-Za-z0-9_]*"
     r")$",
     re.IGNORECASE,
 )
+_TRIPLE_LIT_PARTS_RE = re.compile(
+    r"""^(?P<str_prefix>[rRbBfFuU]{0,2})(?P<quote>"{3}|'{3})(?P<inner>.*)(?P=quote)$""",
+    re.DOTALL,
+)
 _STRING_LIT_PARTS_RE = re.compile(
-    r"""^(?P<str_prefix>[rRbBfF]{0,2})(?P<quote>["'])(?P<inner>.*)(?P=quote)$""",
+    r"""^(?P<str_prefix>[rRbBfFuU]{0,2})(?P<quote>["'`])(?P<inner>.*)(?P=quote)$""",
     re.DOTALL,
 )
 _CONTROL_FLOW_HEADER_RE = re.compile(r"^[ \t]*(?:if|elif|case)\b")
@@ -222,8 +264,20 @@ def _is_code_file(file_path: str | None) -> bool:
     return PurePosixPath(file_path.replace("\\", "/")).suffix.lower() in _CODE_FILE_EXTENSIONS
 
 
+def _validated_code_file_path(raw: object) -> str | None:
+    """Validate a tool-JSON file_path is relative, non-traversal, and a known code extension."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip().replace("\\", "/")
+    if not cleaned or cleaned.startswith("/") or "\x00" in cleaned:
+        return None
+    if ".." in PurePosixPath(cleaned).parts:
+        return None
+    return cleaned if _is_code_file(cleaned) else None
+
+
 def _split_unquoted_trailing(raw_value: str) -> tuple[str, str]:
-    """Split trailing delimiters (`,`, `;`, `:`, unmatched `)`) identically for all matchers."""
+    """Split trailing delimiters (`,`, `;`, `:`, unmatched `)`/`]`/`}`) identically everywhere."""
     core = raw_value
     trailing_chars: list[str] = []
     while core:
@@ -237,6 +291,9 @@ def _split_unquoted_trailing(raw_value: str) -> tuple[str, str]:
         elif last == "]" and core.count("]") > core.count("["):
             trailing_chars.append(last)
             core = core[:-1]
+        elif last == "}" and core.count("}") > core.count("{"):
+            trailing_chars.append(last)
+            core = core[:-1]
         else:
             break
     trailing_chars.reverse()
@@ -244,20 +301,39 @@ def _split_unquoted_trailing(raw_value: str) -> tuple[str, str]:
 
 
 def _parse_string_literal(raw_value: str) -> tuple[str, str, str] | None:
-    """Return (prefix, quote, inner) if raw_value is a quoted/prefixed string literal."""
+    """Return (prefix, quote, inner) for triple, single, double, or backtick string literals."""
+    tm = _TRIPLE_LIT_PARTS_RE.match(raw_value)
+    if tm:
+        return tm.group("str_prefix"), tm.group("quote"), tm.group("inner")
     m = _STRING_LIT_PARTS_RE.match(raw_value)
     if not m:
         return None
     return m.group("str_prefix"), m.group("quote"), m.group("inner")
 
 
-def _is_literal_string_secret(str_prefix: str, inner: str) -> bool:
-    """Return True if a quoted/prefixed string literal holds a static non-placeholder value."""
-    if not inner or inner == REDACTED_TOKEN or _INTERPOLATION_ONLY_RE.match(inner):
+def _is_literal_string_secret(str_prefix: str, quote: str, inner: str) -> bool:
+    """Return True if a quoted/prefixed/backtick string literal holds a static secret value."""
+    if not inner or inner == REDACTED_TOKEN:
         return False
-    if "f" in str_prefix.lower() and ("{" in inner and "}" in inner):
+    if _INTERPOLATION_ONLY_RE.match(inner):
+        return False
+    m_def = _INTERPOLATION_WITH_DEFAULT_RE.match(inner)
+    if m_def:
+        return m_def.group("default") != REDACTED_TOKEN
+    if quote == "`" and "${" in inner and "}" in inner:
+        return False
+    if "f" in str_prefix.lower() and "{" in inner and "}" in inner:
         return False
     return True
+
+
+def _redact_string_inner(str_prefix: str, quote: str, inner: str) -> str:
+    m_def = _INTERPOLATION_WITH_DEFAULT_RE.match(inner)
+    if m_def:
+        return (
+            f"{str_prefix}{quote}{m_def.group('head')}{REDACTED_TOKEN}{m_def.group('tail')}{quote}"
+        )
+    return f"{str_prefix}{quote}{REDACTED_TOKEN}{quote}"
 
 
 def _is_on_control_flow_header(match: re.Match[str]) -> bool:
@@ -274,7 +350,7 @@ def _is_code_reference_or_type(core: str, *, sep: str) -> bool:
         return False
     if sep == "=" and _CALL_EXPR_RE.match(core):
         callee = core.split("(", 1)[0]
-        if callee.lower() == "getenv":
+        if callee.lower() in {"getenv", "os.getenv"}:
             return False
         return bool(_IDENT_DOTTED_RE.match(callee))
     return bool(_CODE_IDENT_OR_TYPE_RE.match(core))
@@ -290,26 +366,28 @@ def _should_redact_header_assignment(
     str_parts = _parse_string_literal(raw_value)
     if str_parts is not None:
         str_prefix, quote, inner = str_parts
-        if scheme_present:
-            stripped = inner
-        else:
+        if not scheme_present:
             m_inner_scheme = re.match(r"^(?:bearer|basic|token)[ \t]+(.*)$", inner, re.I)
             if m_inner_scheme:
                 scheme_word = inner[: m_inner_scheme.start(1)]
                 rest = m_inner_scheme.group(1)
                 if not rest or rest == REDACTED_TOKEN or _INTERPOLATION_ONLY_RE.match(rest):
                     return False, raw_value, ""
-                if "f" in str_prefix.lower() and ("{" in rest and "}" in rest):
+                if (quote == "`" or "f" in str_prefix.lower()) and "{" in rest and "}" in rest:
                     return False, raw_value, ""
                 return True, f"{str_prefix}{quote}{scheme_word}{REDACTED_TOKEN}{quote}", ""
-            stripped = inner
-        if not _is_literal_string_secret(str_prefix, stripped):
+        if not _is_literal_string_secret(str_prefix, quote, inner):
             return False, raw_value, ""
-        return True, f"{str_prefix}{quote}{REDACTED_TOKEN}{quote}", ""
+        return True, _redact_string_inner(str_prefix, quote, inner), ""
 
     core, trailing = _split_unquoted_trailing(raw_value)
     if not core or core == REDACTED_TOKEN or _INTERPOLATION_ONLY_RE.match(core):
         return False, core, trailing
+    m_def = _INTERPOLATION_WITH_DEFAULT_RE.match(core)
+    if m_def:
+        if m_def.group("default") == REDACTED_TOKEN:
+            return False, core, trailing
+        return True, f"{m_def.group('head')}{REDACTED_TOKEN}{m_def.group('tail')}", trailing
     if _STRICT_ENV_REF_RE.match(core) or _BARE_BOOL_OR_NULL_RE.match(core):
         return False, core, trailing
     if core.lower() in _TYPE_ANNOTATION_NAMES or core in _PYTHON_JS_KEYWORDS:
@@ -339,6 +417,7 @@ def _should_redact_secret_assignment(
     raw_value: str,
     *,
     sep: str = ":",
+    quoted_key: bool = False,
     is_code_file: bool = False,
     on_control_flow_header: bool = False,
 ) -> tuple[bool, str, str]:
@@ -350,30 +429,45 @@ def _should_redact_secret_assignment(
     str_parts = _parse_string_literal(raw_value)
     if str_parts is not None:
         str_prefix, quote, inner = str_parts
-        if not _is_literal_string_secret(str_prefix, inner):
+        if not _is_literal_string_secret(str_prefix, quote, inner):
             return False, raw_value, ""
-        return True, f"{str_prefix}{quote}{REDACTED_TOKEN}{quote}", ""
+        return True, _redact_string_inner(str_prefix, quote, inner), ""
 
     core, trailing = _split_unquoted_trailing(raw_value)
     if not core or core == REDACTED_TOKEN or core in {"[]", "{}"}:
         return False, core, trailing
-    if _INTERPOLATION_ONLY_RE.match(core) or _BARE_BOOL_OR_NULL_RE.match(core):
+    if _INTERPOLATION_ONLY_RE.match(core):
         return False, core, trailing
-    if _STRICT_ENV_REF_RE.match(core):
+    m_def = _INTERPOLATION_WITH_DEFAULT_RE.match(core)
+    if m_def:
+        if m_def.group("default") == REDACTED_TOKEN:
+            return False, core, trailing
+        return True, f"{m_def.group('head')}{REDACTED_TOKEN}{m_def.group('tail')}", trailing
+    if _BARE_BOOL_OR_NULL_RE.match(core) or _STRICT_ENV_REF_RE.match(core):
         return False, core, trailing
+    # In code files, leave unquoted structural list/dict starts intact (e.g., `secret: [a, b]`).
+    if is_code_file and (
+        (core.startswith("[") and not core.startswith("[REDACTED")) or core.startswith("{")
+    ):
+        return False, raw_value, ""
     if core.lower() in _TYPE_ANNOTATION_NAMES or core in _PYTHON_JS_KEYWORDS:
         return False, core, trailing
     # Numeric literals on NON-EXEMPT secret keys MUST be redacted!
     if _NUMERIC_LITERAL_RE.match(core):
         return True, REDACTED_TOKEN, trailing
     # Tightened call exemption: only on `=` (not YAML/TOML `:`), valid ident/dotted callee,
-    # and never for getenv(non_literal_secret).
+    # and never for getenv / os.getenv with non-literal argument.
     if sep == "=" and _CALL_EXPR_RE.match(core):
         callee = core.split("(", 1)[0]
-        if callee.lower() != "getenv" and _IDENT_DOTTED_RE.match(callee):
+        if callee.lower() not in {"getenv", "os.getenv"} and _IDENT_DOTTED_RE.match(callee):
             return False, core, trailing
-    # In code files (.py/.js/.ts/...), unquoted identifiers/member refs/types are not secrets.
-    if is_code_file and _is_code_reference_or_type(core, sep=sep):
+    # Unquoted hyphenated keys (e.g., aws-secret-access-key: val) are YAML/header syntax,
+    # never Python types. Quoted dict keys (e.g., {"x-api-key": api_key}) still honor code refs.
+    if (
+        is_code_file
+        and (quoted_key or "-" not in normalized_key)
+        and _is_code_reference_or_type(core, sep=sep)
+    ):
         return False, core, trailing
     return True, REDACTED_TOKEN, trailing
 
@@ -384,6 +478,7 @@ def _redact_secret_assign_match(match: re.Match[str], *, is_code_file: bool) -> 
         match.group("key"),
         match.group("value"),
         sep=match.group("sep"),
+        quoted_key=bool(match.group("quote_k")),
         is_code_file=is_code_file,
         on_control_flow_header=_is_on_control_flow_header(match),
     )
@@ -397,9 +492,14 @@ def _env_fallback_is_secret(match: re.Match[str]) -> bool:
         match.group("env_name_call")
         or match.group("env_name_or")
         or match.group("env_name_idx")
+        or match.group("env_name_js_ob")
+        or match.group("env_name_js_b")
+        or match.group("env_name_js_opt")
         or match.group("env_name_js")
         or ""
     )
+    if env_name.strip().lower() in EXEMPT_KEY_NAMES or env_name.strip().upper() == "PWD":
+        return False
     if _SECRET_ENV_NAME_RE.search(env_name):
         return True
     line_start = match.string.rfind("\n", 0, match.start()) + 1
@@ -417,26 +517,29 @@ def _redact_env_fallback_match(match: re.Match[str]) -> str:
     if str_parts is None:
         return match.group(0)
     str_prefix, quote, inner = str_parts
-    if not _is_literal_string_secret(str_prefix, inner):
+    if not _is_literal_string_secret(str_prefix, quote, inner):
         return match.group(0)
-    return f"{match.group('prefix')}{str_prefix}{quote}{REDACTED_TOKEN}{quote}"
+    return f"{match.group('prefix')}{_redact_string_inner(str_prefix, quote, inner)}"
 
 
-def _should_redact_json_value(key: str, value: object) -> bool:
-    """Return True if a JSON dict key/value pair holds a literal secret."""
-    if not _SECRET_KEY_FULL_RE.match(key):
-        return False
-    if key.lower() in EXEMPT_KEY_NAMES:
-        return False
+def _json_scalar_redaction(key: str, value: object) -> tuple[bool, object]:
+    """Return (should_redact, replacement) for a JSON scalar under a non-exempt secret key."""
+    if not _SECRET_KEY_FULL_RE.match(key) or key.lower() in EXEMPT_KEY_NAMES:
+        return False, value
     if isinstance(value, str):
         if not value or value == REDACTED_TOKEN or _INTERPOLATION_ONLY_RE.match(value):
-            return False
+            return False, value
+        m_def = _INTERPOLATION_WITH_DEFAULT_RE.match(value)
+        if m_def:
+            if m_def.group("default") == REDACTED_TOKEN:
+                return False, value
+            return True, f"{m_def.group('head')}{REDACTED_TOKEN}{m_def.group('tail')}"
         if _STRICT_ENV_REF_RE.match(value) or _BARE_BOOL_OR_NULL_RE.match(value):
-            return False
-        return True
+            return False, value
+        return True, REDACTED_TOKEN
     if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return True
-    return False
+        return True, REDACTED_TOKEN
+    return False, value
 
 
 def extract_endpoint_secrets(
@@ -484,7 +587,7 @@ def contains_credential_pattern(text: str, *, file_path: str | None = None) -> b
     for match in _ENV_FALLBACK_RE.finditer(text):
         if _env_fallback_is_secret(match):
             parts = _parse_string_literal(match.group("value"))
-            if parts and _is_literal_string_secret(parts[0], parts[2]):
+            if parts and _is_literal_string_secret(*parts):
                 return True
     for match in _ASSIGNMENT.finditer(text):
         should, _, _ = _should_redact_header_assignment(
@@ -499,6 +602,7 @@ def contains_credential_pattern(text: str, *, file_path: str | None = None) -> b
             match.group("key"),
             match.group("value"),
             sep=match.group("sep"),
+            quoted_key=bool(match.group("quote_k")),
             is_code_file=code_file,
             on_control_flow_header=_is_on_control_flow_header(match),
         )
@@ -522,7 +626,7 @@ def contains_unredacted_credential(
     for match in _ENV_FALLBACK_RE.finditer(text):
         if _env_fallback_is_secret(match):
             parts = _parse_string_literal(match.group("value"))
-            if parts and _is_literal_string_secret(parts[0], parts[2]):
+            if parts and _is_literal_string_secret(*parts):
                 return True
     for match in _ASSIGNMENT.finditer(text):
         should, _, _ = _should_redact_header_assignment(
@@ -537,6 +641,7 @@ def contains_unredacted_credential(
             match.group("key"),
             match.group("value"),
             sep=match.group("sep"),
+            quoted_key=bool(match.group("quote_k")),
             is_code_file=code_file,
             on_control_flow_header=_is_on_control_flow_header(match),
         )
@@ -628,35 +733,82 @@ class Redactor:
         except Exception as exc:  # noqa: BLE001
             raise RedactionError(f"Redaction failed: {type(exc).__name__}") from None
 
-    def _clean(self, value: object, *, file_path: str | None = None) -> object:
+    def _clean(
+        self,
+        value: object,
+        *,
+        file_path: str | None = None,
+        track_stats: bool = True,
+        secret_list_key: str | None = None,
+    ) -> object:
         if isinstance(value, str):
-            return self.text(value, file_path=file_path)
+            return self.text(value, file_path=file_path, track_stats=track_stats)
         if isinstance(value, list):
-            return [self._clean(item, file_path=file_path) for item in value]
+            if secret_list_key is not None:
+                out_list: list[object] = []
+                for item in value:
+                    should, repl = _json_scalar_redaction(secret_list_key, item)
+                    if should:
+                        out_list.append(repl)
+                        if track_stats:
+                            self._redacted_lines_count += 1
+                            if file_path is not None:
+                                self._redacted_files.add(file_path)
+                    else:
+                        out_list.append(
+                            self._clean(item, file_path=file_path, track_stats=track_stats)
+                        )
+                return out_list
+            return [
+                self._clean(item, file_path=file_path, track_stats=track_stats) for item in value
+            ]
         if isinstance(value, dict):
+            next_fp = _validated_code_file_path(value.get("file_path")) or file_path
             cleaned: dict[str, object] = {}
             for k, v in value.items():
                 key_str = str(k)
                 if key_str.casefold() in self._fields:
                     continue
-                clean_key = self.text(key_str, file_path=file_path)
-                if _should_redact_json_value(key_str, v):
-                    cleaned[clean_key] = REDACTED_TOKEN
-                    self._redacted_lines_count += 1
-                    if file_path is not None:
-                        self._redacted_files.add(file_path)
+                clean_key = self.text(key_str, file_path=file_path, track_stats=track_stats)
+                should, repl = _json_scalar_redaction(key_str, v)
+                if should:
+                    cleaned[clean_key] = repl
+                    if track_stats:
+                        self._redacted_lines_count += 1
+                        if next_fp is not None:
+                            self._redacted_files.add(next_fp)
+                elif (
+                    isinstance(v, list)
+                    and _SECRET_KEY_FULL_RE.match(key_str)
+                    and (key_str.lower() not in EXEMPT_KEY_NAMES)
+                ):
+                    cleaned[clean_key] = self._clean(
+                        v,
+                        file_path=next_fp,
+                        track_stats=track_stats,
+                        secret_list_key=key_str,
+                    )
                 else:
-                    cleaned[clean_key] = self._clean(v, file_path=file_path)
+                    child_fp = next_fp if key_str in {"content", "snippet"} else file_path
+                    if isinstance(v, (dict, list)):
+                        child_fp = next_fp
+                    cleaned[clean_key] = self._clean(v, file_path=child_fp, track_stats=track_stats)
             return cleaned
         return value
 
-    def json_text(self, value: str, *, file_path: str | None = None) -> str:
+    def json_text(
+        self,
+        value: str,
+        *,
+        file_path: str | None = None,
+        track_stats: bool = True,
+    ) -> str:
         # Decode escapes before looking for secrets, and preserve JSON quoting.
         try:
             decoded = json.loads(value)
         except (ValueError, RecursionError):
-            return self.text(value, file_path=file_path)
-        clean = self._clean(decoded, file_path=file_path)
+            return self.text(value, file_path=file_path, track_stats=track_stats)
+        clean = self._clean(decoded, file_path=file_path, track_stats=track_stats)
         if clean == decoded:
             return value
         return json.dumps(clean, ensure_ascii=False, separators=(",", ":"))
