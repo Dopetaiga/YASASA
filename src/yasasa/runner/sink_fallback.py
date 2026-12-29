@@ -68,6 +68,10 @@ _NON_HTTP_RECEIVER_NAMES: frozenset[str] = frozenset(
         "entry",
         "obj",
         "node",
+        "keys",
+        "aliases",
+        "locks",
+        "failures",
     }
 )
 _SHELL_INTERPRETERS: frozenset[str] = frozenset(
