@@ -543,3 +543,129 @@ def test_locator_sends_persona_final_step_hint_without_duplicate_user(tmp_path: 
     assert "read-only tools are no longer available" in hint
     assert "submit_locations" in hint
     assert "empty `targets` list" in hint
+    assert "<=400 chars" in hint
+    assert "<=240 chars" in hint
+
+
+def test_locator_clamps_verbose_prose_after_redaction_and_reports_invalid_schema(
+    tmp_path: Path,
+) -> None:
+    repo = _make_multifile_ts_repo(tmp_path)
+    secret_prefix = "sk-" + ("A" * 24)
+    # Place secret directly across char 400 / 240 boundary so pre-redaction truncation would leak
+    verbose_summary = ("s" * 389) + " " + secret_prefix + ("t" * 40)
+    verbose_reason = ("r" * 234) + " " + secret_prefix + ("u" * 30)
+    seen_schema: list[dict[str, Any]] = []
+
+    def clamp_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        submit = next(t for t in body["tools"] if t["function"]["name"] == "submit_locations")
+        seen_schema.append(submit["function"]["parameters"])
+        return _tool_reply(
+            [
+                {
+                    "id": "s_verbose",
+                    "type": "function",
+                    "function": {
+                        "name": "submit_locations",
+                        "arguments": json.dumps(
+                            {
+                                "targets": [
+                                    {
+                                        "path": "src/storage.ts",
+                                        "start_line": 3,
+                                        "end_line": 6,
+                                        "role": "sink",
+                                        "reason": verbose_reason,
+                                    }
+                                ],
+                                "summary": verbose_summary,
+                            }
+                        ),
+                    },
+                }
+            ]
+        )
+
+    settings = Settings(
+        fast=[Endpoint(base_url="http://127.0.0.1:3425/v1", model="mock-fast")],
+        strong=[Endpoint(base_url="http://127.0.0.1:3425/v1", model="mock-strong")],
+        cache_path=tmp_path / "clamp.db",
+    )
+    with (
+        create_staging_view(repo, allowed_extensions=frozenset({".ts"})) as staging,
+        TieredModelGateway(
+            settings, transport=httpx.MockTransport(clamp_handler), sleep=lambda _: None
+        ) as gw,
+    ):
+        sandbox = StagingFileSandbox(staging.staging_dir, staging.model_accessible_files)
+        res = FastCodeLocator(gw, sandbox, max_steps=1).locate(
+            {"question": "Locate readAsset sink"},
+            parent_trust_domain=("http", "127.0.0.1", 3425),
+        )
+
+    # Advertised JSON schema preserves strict nominal bounds
+    assert seen_schema[0]["properties"]["summary"]["maxLength"] == 400
+    assert seen_schema[0]["$defs"]["LocatorTarget"]["properties"]["reason"]["maxLength"] == 240
+    assert res.ok is True
+    assert res.terminated_reason == "SUBMITTED"
+    assert res.truncated is False
+    obs = json.loads(res.observation_json)
+    assert len(obs["summary"]) <= 400
+    assert len(obs["snippets"][0]["reason"]) <= 240
+    assert secret_prefix not in res.observation_json
+    assert "sk-AAAA" not in res.observation_json
+
+    # Structural schema error on final step (e.g. extra field / invalid role) still fails cleanly
+    # and surfaces safe INVALID_SCHEMA detail in observation_json
+    extra_secret = "sk-extra-field-secret-999999"
+
+    def invalid_handler(_req: httpx.Request) -> httpx.Response:
+        return _tool_reply(
+            [
+                {
+                    "id": "s_bad",
+                    "type": "function",
+                    "function": {
+                        "name": "submit_locations",
+                        "arguments": json.dumps(
+                            {
+                                "targets": [
+                                    {
+                                        "path": "src/storage.ts",
+                                        "start_line": 3,
+                                        "end_line": 6,
+                                        "role": "invalid_role",
+                                        "reason": "Bad role",
+                                    }
+                                ],
+                                "summary": "Bad submission",
+                                "unexpected": extra_secret,
+                            }
+                        ),
+                    },
+                }
+            ]
+        )
+
+    with (
+        create_staging_view(repo, allowed_extensions=frozenset({".ts"})) as staging,
+        TieredModelGateway(
+            settings, transport=httpx.MockTransport(invalid_handler), sleep=lambda _: None
+        ) as gw,
+    ):
+        sandbox = StagingFileSandbox(staging.staging_dir, staging.model_accessible_files)
+        res_bad = FastCodeLocator(gw, sandbox, max_steps=1).locate(
+            {"question": "Locate readAsset sink"},
+            parent_trust_domain=("http", "127.0.0.1", 3425),
+        )
+
+    assert res_bad.ok is False
+    assert res_bad.status_code == "LOCATOR_UNAVAILABLE"
+    assert res_bad.terminated_reason == "MAX_STEPS_EXCEEDED"
+    assert res_bad.failure_class == "MAX_STEPS"
+    obs_bad = json.loads(res_bad.observation_json)
+    assert obs_bad["error_code"] == "INVALID_SCHEMA"
+    assert "targets.0.role:literal_error" in obs_bad["detail"]
+    assert "unexpected:extra_forbidden" in obs_bad["detail"]
+    assert extra_secret not in res_bad.observation_json
