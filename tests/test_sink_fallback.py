@@ -368,3 +368,55 @@ def test_python_httpx2_ssrf_sinks_match_module_and_client_instances(tmp_path: Pa
         ln == 6 and rule.endswith(".post") and cwe == "CWE-918:SSRF" for ln, rule, cwe in hits
     )
     assert all(ln not in {7, 8} for ln, _, _ in hits)
+
+
+def test_python_dict_receiver_blacklist_suppresses_fastmcp_false_positives(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "py_dict_recv"
+    (repo / "app").mkdir(parents=True)
+    (repo / "app" / "oauth.py").write_text(
+        "\n".join(
+            [
+                "import httpx2",
+                "",
+                "GOOGLE_SCOPE_ALIASES = {}",
+                "",
+                "class Provider:",
+                "    async def refresh(",
+                "        self, key, scope, kid, keys,",
+                "        client, http_client, s, session, api_client, url,",
+                "    ):",
+                "        _a = self._refresh_locks.get(key)",
+                "        _b = self._discovery_failures.get(key)",
+                "        _c = GOOGLE_SCOPE_ALIASES.get(scope)",
+                "        _d = keys.get(kid)",
+                "        r1 = await client.get(url)",
+                "        r2 = await http_client.post(url)",
+                "        r3 = await self._client.post(url)",
+                "        r4 = await s.get(url)",
+                "        r5 = await session.get(url)",
+                "        r6 = await api_client.get(url)",
+                "        return r1, r2, r3, r4, r5, r6",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    rules = load_rule_bundle(
+        [default_rule_path_for_language("python")], base_dir=REPO_ROOT
+    ).merged_rules
+    with create_staging_view(repo, allowed_extensions=PYTHON_PROFILE.source_extensions) as staging:
+        sandbox = StagingFileSandbox(staging.staging_dir, staging.model_accessible_files)
+        res = scan_deterministic_sink_fallback(
+            sandbox,
+            rules,
+            max_candidates=20,
+            max_per_file=20,
+        )
+
+    hit_lines = {f.sink_line for f in res.findings}
+    assert hit_lines.isdisjoint({10, 11, 12, 13})
+    assert hit_lines == {14, 15, 16, 17, 18, 19}
+    assert all(f.cwe_tag == "CWE-918:SSRF" for f in res.findings)
