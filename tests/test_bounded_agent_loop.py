@@ -745,3 +745,55 @@ def test_bounded_loop_repairs_malformed_tool_args_json_once(tmp_path: Path) -> N
         )
     assert mixed_calls == 1
     assert out4.terminated_reason == "PROTOCOL_ERROR"
+
+
+def test_bounded_loop_final_step_invalid_schema_preserves_safe_error_detail(tmp_path: Path) -> None:
+    secret_val = "sk-final-step-secret-do-not-leak-987654"
+
+    def invalid_final(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "bad_schema_final",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "submit_result",
+                                        "arguments": json.dumps(
+                                            {
+                                                "answer": "ok",
+                                                "score": "not-an-int",
+                                                "extra_field": secret_val,
+                                            }
+                                        ),
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ]
+            },
+        )
+
+    with _make_gateway(tmp_path, invalid_final) as gw:
+        out = BoundedAgentLoop(gw, _loop_cfg(max_steps=1)).run(
+            initial_messages=[{"role": "user", "content": "start"}],
+            readonly_handler=_ok_handler,
+        )
+
+    assert out.terminated_reason == "MAX_STEPS_EXCEEDED"
+    assert out.failure_class == "MAX_STEPS"
+    assert out.attempted_turns == 1
+    assert out.trace[-1].status_code == "INVALID_SCHEMA"
+    assert out.error_reason is not None
+    assert "INVALID_SCHEMA" in out.error_reason
+    assert "score:int_parsing" in out.error_reason
+    assert "extra_field:extra_forbidden" in out.error_reason
+    assert secret_val not in out.error_reason
+    assert "not-an-int" not in out.error_reason

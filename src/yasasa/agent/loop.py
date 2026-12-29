@@ -582,6 +582,20 @@ class BoundedAgentLoop[T: BaseModel]:
                             }
                         )
                         continue
+                    safe_errors = self.gateway.redact_text(
+                        ", ".join(
+                            f"{'.'.join(str(p) for p in err['loc']) or '<root>'}:{err['type']}"
+                            for err in details[:5]
+                        )
+                    )[:240]
+                    return finish(
+                        "MAX_STEPS_EXCEEDED",
+                        redact_log_text(
+                            f"Exceeded max_steps ({cfg.max_steps}): final "
+                            f"{cfg.terminal_tool_name} failed INVALID_SCHEMA ({safe_errors})"
+                        ),
+                        "MAX_STEPS",
+                    )
 
             if candidate is None:
                 continue

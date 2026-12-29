@@ -25,6 +25,10 @@ MAX_LOCATOR_SNIPPETS = 4
 MAX_LOCATOR_SNIPPET_LINES = 40
 MAX_LOCATOR_TARGETS = 6
 MAX_LOCATOR_QUESTION_CHARS = 500
+MAX_LOCATOR_REASON_CHARS = 240
+MAX_LOCATOR_SUMMARY_CHARS = 400
+_MAX_LOCATOR_REASON_RAW_CHARS = 1000
+_MAX_LOCATOR_SUMMARY_RAW_CHARS = 2000
 _LOCATOR_READONLY_TOOLS: frozenset[str] = frozenset(
     {
         "read_file_lines",
@@ -60,7 +64,36 @@ class LocatorSubmission(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     targets: list[LocatorTarget] = Field(default_factory=list, max_length=MAX_LOCATOR_TARGETS)
-    summary: str = Field(min_length=1, max_length=400)
+    summary: str = Field(min_length=1, max_length=MAX_LOCATOR_SUMMARY_CHARS)
+
+
+class _LocatorTargetIngest(BaseModel):
+    """Internal ingest schema accepting bounded verbose reason prior to redaction+clamping."""
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    path: str = Field(min_length=1, max_length=260)
+    start_line: PositiveInt
+    end_line: PositiveInt
+    role: Literal["entrypoint", "propagator", "sanitizer", "sink", "config", "context"]
+    reason: str = Field(min_length=1, max_length=_MAX_LOCATOR_REASON_RAW_CHARS)
+
+    @model_validator(mode="after")
+    def _check_span(self) -> _LocatorTargetIngest:
+        if self.end_line < self.start_line:
+            raise ValueError("end_line must be >= start_line")
+        return self
+
+
+class _LocatorSubmissionIngest(BaseModel):
+    """Internal ingest schema preserving strict advertised bounds in model_json_schema()."""
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    targets: list[_LocatorTargetIngest] = Field(
+        default_factory=list, max_length=MAX_LOCATOR_TARGETS
+    )
+    summary: str = Field(min_length=1, max_length=_MAX_LOCATOR_SUMMARY_RAW_CHARS)
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,7 +124,11 @@ def _submit_locations_schema() -> dict[str, Any]:
             "name": "submit_locations",
             "description": (
                 "Submit up to 6 verified file:line coordinate targets relevant to the code "
-                "location question. Do not paste source code; the kernel will re-slice exact lines."
+                "location question. Do not paste source code; the kernel will re-slice exact "
+                "lines. Schema bounds: `summary` 1..400 chars; each target has only `path` "
+                "(<=260 chars), `start_line` (>=1), `end_line` (>=start_line), `role` "
+                "(entrypoint|propagator|sanitizer|sink|config|context), and `reason` 1..240 chars. "
+                "No extra fields."
             ),
             "parameters": LocatorSubmission.model_json_schema(),
         },
@@ -345,18 +382,20 @@ class FastCodeLocator:
             max_steps=self.max_steps,
             readonly_tool_names=_LOCATOR_READONLY_TOOLS,
             terminal_tool_name="submit_locations",
-            terminal_schema=LocatorSubmission,
+            terminal_schema=_LocatorSubmissionIngest,
             tools_all=(*det_tools, submit_tool),
             tools_terminal_only=(submit_tool,),
             temperature=0.0,
             final_step_tool_choice={"type": "function", "function": {"name": "submit_locations"}},
             final_step_prompt_hint=(
                 "This is the final step and read-only tools are no longer available. "
-                "Call `submit_locations` now with a concise `summary` and only the exact "
-                "`(path, start_line, end_line, role, reason)` targets already verified from "
-                "tool outputs (up to 6). Do not call any other tool, do not guess line numbers, "
-                "and submit an empty `targets` list with a factual summary if no target was "
-                "verified."
+                "Call `submit_locations` now with a concise `summary` (<=400 chars) and only "
+                "the exact `(path, start_line, end_line, role, reason)` targets already verified "
+                "from tool outputs (up to 6; `path` <=260 chars, `end_line >= start_line`, "
+                "`role` in entrypoint|propagator|sanitizer|sink|config|context, `reason` "
+                "<=240 chars, no extra fields). Do not call any other tool, do not guess line "
+                "numbers, and submit an empty `targets` list with a factual summary if no target "
+                "was verified."
             ),
             non_tool_prompt_hint=(
                 "Invoke a deterministic read-only tool or call `submit_locations`."
@@ -374,25 +413,48 @@ class FastCodeLocator:
         )
         sub_steps_used = sub_out.attempted_turns
         if sub_out.terminated_reason != "SUBMITTED" or sub_out.payload is None:
+            error_code = (
+                "INVALID_SCHEMA"
+                if sub_out.error_reason and "INVALID_SCHEMA" in sub_out.error_reason
+                else None
+            )
             return replace(
                 self._unavailable_result(
                     sub_out.terminated_reason,
                     sub_steps=sub_steps_used,
                     scanned_files=len(touched_files),
+                    error_code=error_code,
+                    detail=sub_out.error_reason if error_code else None,
                 ),
                 terminated_reason=sub_out.terminated_reason,
                 failure_class=sub_out.failure_class,
                 attempted_turns=sub_steps_used,
             )
 
+        # Post-redaction normalization: clamp only harmless prose lengths so secrets spanning
+        # the nominal limit are always redacted in full before any truncation. Preserve expanded
+        # short summaries so the envelope guard below still records ENVELOPE_LIMIT/truncated.
+        normalized_targets = [
+            LocatorTarget(
+                path=t.path,
+                start_line=t.start_line,
+                end_line=t.end_line,
+                role=t.role,
+                reason=self.gateway.redact_text(t.reason)[:MAX_LOCATOR_REASON_CHARS],
+            )
+            for t in sub_out.payload.targets
+        ]
+        summary_clean = self.gateway.redact_text(sub_out.payload.summary)
+        if len(sub_out.payload.summary) > MAX_LOCATOR_SUMMARY_CHARS:
+            summary_clean = summary_clean[:MAX_LOCATOR_SUMMARY_CHARS]
+
         # Kernel ground-truth re-slicing (never trust LLM-quoted code or unverified line numbers!)
         snippets, dropped, reasons = _re_slice_verified_targets(
             self.sandbox,
-            sub_out.payload.targets,
+            normalized_targets,
             max_snippets=raw_max,
             redact_text=self.gateway.redact_text,
         )
-        summary_clean = self.gateway.redact_text(sub_out.payload.summary)
 
         # Keep serialized JSON strictly <= MAX_TOOL_OUTPUT_CHARS without ever breaking JSON!
         while True:
@@ -476,23 +538,27 @@ class FastCodeLocator:
         *,
         sub_steps: int,
         scanned_files: int,
+        error_code: str | None = None,
+        detail: str | None = None,
     ) -> FastLocatorResult:
-        obs = json.dumps(
-            {
-                "ok": False,
-                "status_code": "LOCATOR_UNAVAILABLE",
-                "reason": reason,
-                "note": "Fast locator unavailable; continue using the 5 deterministic tools.",
-                "coverage": {
-                    "sub_steps_used": sub_steps,
-                    "scanned_files_count": scanned_files,
-                    "truncated": False,
-                    "dropped_invalid_targets": 0,
-                },
-                "snippets": [],
+        payload: dict[str, Any] = {
+            "ok": False,
+            "status_code": "LOCATOR_UNAVAILABLE",
+            "reason": reason,
+            "note": "Fast locator unavailable; continue using the 5 deterministic tools.",
+            "coverage": {
+                "sub_steps_used": sub_steps,
+                "scanned_files_count": scanned_files,
+                "truncated": False,
+                "dropped_invalid_targets": 0,
             },
-            ensure_ascii=False,
-        )
+            "snippets": [],
+        }
+        if error_code:
+            payload["error_code"] = error_code
+        if detail:
+            payload["detail"] = self.gateway.redact_text(detail)[:300]
+        obs = json.dumps(payload, ensure_ascii=False)
         return FastLocatorResult(
             ok=False,
             status_code="LOCATOR_UNAVAILABLE",
