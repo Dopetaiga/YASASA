@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -190,6 +191,7 @@ class BoundedCriticAgent:
         *,
         locator_active: bool,
         layout: str = "legacy",
+        extra_cache_parts: Mapping[str, Any] | None = None,
     ) -> tuple[str | None, str | None]:
         routes = self.gateway.routes_for_tier("strong")
         if not routes:
@@ -211,7 +213,7 @@ class BoundedCriticAgent:
             else:
                 fast_identity = "NO_SAME_DOMAIN_FAST"
         tool_names_sorted = sorted(str(t.get("function", {}).get("name", "")) for t in tools_all)
-        params_digest = combined_sha256(
+        hash_parts: list[Any] = [
             [
                 {"role": m["role"], "content": self.gateway.redact_text(m["content"])}
                 for m in initial_messages
@@ -229,7 +231,10 @@ class BoundedCriticAgent:
             fast_identity,
             primary.reasoning_effort,
             _policy_version_hash(),
-        )
+        ]
+        if extra_cache_parts:
+            hash_parts.append(dict(extra_cache_parts))
+        params_digest = combined_sha256(*hash_parts)
         return cache_context.key(ep_identity, params_digest), model_label
 
     @scope("session")
@@ -241,6 +246,7 @@ class BoundedCriticAgent:
         sandbox: StagingFileSandbox,
         cache_context: CacheContext,
         playbook: str = "",
+        extra_cache_parts: Mapping[str, Any] | None = None,
     ) -> AgentCriticOutcome:
         started = time.monotonic_ns()
         verify_ns = 0
@@ -355,7 +361,12 @@ class BoundedCriticAgent:
 
         # 1. Policy-aware session cache lookup (re-verifies citations on cache hit!)
         cache_key, primary_model = self._build_cache_key(
-            cache_context, initial_messages, tools_all, locator_active=locator_active, layout=layout
+            cache_context,
+            initial_messages,
+            tools_all,
+            locator_active=locator_active,
+            layout=layout,
+            extra_cache_parts=extra_cache_parts,
         )
         if cache_key is not None and primary_model is not None:
             cached = self.gateway.cache.get(

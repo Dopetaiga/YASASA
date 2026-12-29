@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 import jinja2
 
 from ..models import AnyAuditReport, AuditReportV13
+from ..recon.schemas import RULE_OVERLAY_FILENAME, RuleOverlay, serialize_rule_overlay
 from ..runtime_diagnostics import FILENAME, RuntimeDiagnostics, serialize_diagnostics
 from ._advisory import eligible_advisory_items, render_advisory_markdown, write_advisory_drafts
 from ._markdown import markdown
@@ -73,6 +74,7 @@ class RenderedReportPaths:
     markdown_path: Path
     html_path: Path
     advisory_paths: dict[str, Path] = field(default_factory=dict)
+    overlay_path: Path | None = None
 
     @property
     def run_dir(self) -> Path:
@@ -139,6 +141,7 @@ def write_reports(
     emit_advisories: bool = False,
     elapsed_ms_fn: Callable[[], int] | None = None,
     diagnostics_builder: Callable[[], RuntimeDiagnostics] | None = None,
+    overlay_builder: Callable[[], str] | None = None,
 ) -> RenderedReportPaths:
     """Publish redacted display files first, then atomically publish audit_report.json last."""
     from ..runner.staging import validate_output_dir
@@ -190,12 +193,29 @@ def write_reports(
             )
             _stage_and_replace(run_dir / FILENAME, attachment)
 
+        overlay_path: Path | None = None
+        if overlay_builder is not None:
+            target = RULE_OVERLAY_FILENAME
+            raw_overlay = overlay_builder()
+            validated_overlay = RuleOverlay.model_validate_json(raw_overlay, strict=True)
+            safe_overlay = serialize_rule_overlay(validated_overlay, extra_secrets=extra_secrets)
+            overlay_path = run_dir / RULE_OVERLAY_FILENAME
+            _stage_and_replace(overlay_path, safe_overlay)
+
         if elapsed_ms_fn is not None and isinstance(cleaned, AuditReportV13):
             cleaned = cleaned.model_copy(update={"elapsed_ms": elapsed_ms_fn()})
 
         target = paths.json_path.name
         json_text = json.dumps(cleaned.model_dump(mode="json"), ensure_ascii=False, indent=2)
         _stage_and_replace(paths.json_path, json_text)
+        if overlay_path is not None:
+            paths = RenderedReportPaths(
+                paths.json_path,
+                paths.markdown_path,
+                paths.html_path,
+                advisory_paths=paths.advisory_paths,
+                overlay_path=overlay_path,
+            )
     except (OSError, ValueError) as exc:
         # Do not include arbitrary paths or OS-supplied input in terminal diagnostics.
         if isinstance(exc, OSError) and exc.errno:

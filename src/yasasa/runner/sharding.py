@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..artifacts import RuleBundle
 from ..languages import PYTHON_PROFILE, LanguageProfile
 from ..models import NormalizedFinding, RunStatus, ScanDiagnostics
 from .executor import CommandBuilder, RunResult, YasaPythonRunner
@@ -226,6 +227,7 @@ def run_sharded_scan(
     skip_binary_check: bool = False,
     yasa_version_override: str | None = None,
     profile: LanguageProfile = PYTHON_PROFILE,
+    rule_bundle_override: RuleBundle | None = None,
 ) -> RunResult:
     """Run YASA independently per source shard, isolating timeouts and merging findings."""
     shards = discover_source_shards(
@@ -247,6 +249,7 @@ def run_sharded_scan(
             skip_binary_check=skip_binary_check,
             yasa_version_override=yasa_version_override,
             profile=profile,
+            rule_bundle_override=rule_bundle_override,
         )
 
     all_findings: list[NormalizedFinding] = []
@@ -277,6 +280,7 @@ def run_sharded_scan(
             skip_binary_check=skip_binary_check,
             yasa_version_override=yasa_version,
             profile=profile,
+            rule_bundle_override=rule_bundle_override,
         )
         diag = res.diagnostics
         if rule_manifest is None and res.rule_manifest is not None:

@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ..artifacts import ArtifactValidationError, load_rule_bundle
+from ..artifacts import ArtifactValidationError, RuleBundle, load_rule_bundle
 from ..config import Settings
 from ..languages import PYTHON_PROFILE, LanguageProfile
 from ..models import NormalizedFinding, RuleManifest, ScanDiagnostics
@@ -376,6 +376,7 @@ class YasaPythonRunner:
         skip_binary_check: bool = False,
         yasa_version_override: str | None = None,
         profile: LanguageProfile = PYTHON_PROFILE,
+        rule_bundle_override: RuleBundle | None = None,
     ) -> RunResult:
         """Run YASA against an isolated physical staging copy in a dedicated temp cwd."""
         # 1. Fail-fast binary & rule checks
@@ -384,10 +385,13 @@ class YasaPythonRunner:
             if bin_errors:
                 return self._config_error_result(bin_errors)
 
-        try:
-            rule_bundle = load_rule_bundle(rule_paths, base_dir=base_dir)
-        except ArtifactValidationError as exc:
-            return self._config_error_result([str(exc)])
+        if rule_bundle_override is not None:
+            rule_bundle = rule_bundle_override
+        else:
+            try:
+                rule_bundle = load_rule_bundle(rule_paths, base_dir=base_dir)
+            except ArtifactValidationError as exc:
+                return self._config_error_result([str(exc)])
 
         # 2. Build or reuse isolated physical staging copy
         owns_staging = staging is None

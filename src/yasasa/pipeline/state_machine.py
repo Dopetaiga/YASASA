@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import shutil
+import tempfile
 import time
 import uuid
 from collections.abc import Sequence
@@ -14,6 +16,7 @@ from .. import __version__
 from ..artifacts import (
     DEFAULT_PLAYBOOK_RELATIVE_PATHS,
     ArtifactValidationError,
+    RuleBundle,
     default_rule_path_for_language,
     load_playbooks,
     load_rule_bundle,
@@ -42,6 +45,13 @@ from ..models import (
     SliceSummary,
     TraceHop,
     json_sha256,
+)
+from ..recon.agent import BoundedRepoReconAgent, load_recon_playbook
+from ..recon.merge import merge_rule_overlay
+from ..recon.schemas import (
+    RULE_OVERLAY_FILENAME,
+    RuleOverlaySummary,
+    serialize_rule_overlay,
 )
 from ..runner import (
     ACCESS_POLICY_VERSION,
@@ -152,6 +162,8 @@ class AuditPipeline:
         )
         self._external_gateway = gateway
         self.verifier = verifier or EvidenceVerifier(line_tolerance=2)
+        self.last_overlay_json: str | None = None
+        self.last_overlay_summary: RuleOverlaySummary | None = None
 
     def _empty_telemetry(self, stage_timings: dict[str, int]) -> RunTelemetry:
         return RunTelemetry(
@@ -164,6 +176,28 @@ class AuditPipeline:
             cache_misses=0,
             hallucination_rejected_count=0,
             budget_tripped=False,
+        )
+
+    def _build_telemetry(
+        self,
+        gateway: TieredModelGateway | None,
+        stage_timings: dict[str, int],
+        *,
+        hallucination_rejected_count: int = 0,
+    ) -> RunTelemetry:
+        if gateway is None:
+            return self._empty_telemetry(stage_timings)
+        gw_tel = gateway.telemetry_fields()
+        return RunTelemetry(
+            stage_timings_ms=stage_timings,
+            llm_calls_used=int(gw_tel["llm_calls_used"]),  # type: ignore[arg-type]
+            llm_calls_limit=int(gw_tel["llm_calls_limit"]),  # type: ignore[arg-type]
+            tokens_by_tier=dict(gw_tel["tokens_by_tier"]),  # type: ignore[arg-type]
+            usage_status=gw_tel["usage_status"],  # type: ignore[arg-type]
+            cache_hits=int(gw_tel["cache_hits"]),  # type: ignore[arg-type]
+            cache_misses=int(gw_tel["cache_misses"]),  # type: ignore[arg-type]
+            hallucination_rejected_count=hallucination_rejected_count,
+            budget_tripped=bool(gw_tel["budget_tripped"]),
         )
 
     def _config_error_report(
@@ -237,6 +271,8 @@ class AuditPipeline:
         resolved_target = target_dir.expanduser().resolve(strict=False)
         target_name = resolved_target.name or str(target_dir)
         stage_timings: dict[str, int] = {}
+        self.last_overlay_json = None
+        self.last_overlay_summary = RuleOverlaySummary(status="OFF")
 
         # --- Stage 1: INIT ---
         t_init = time.monotonic_ns()
@@ -325,9 +361,86 @@ class AuditPipeline:
             )
         owns_gateway = False
         gateway = self._external_gateway
+        overlay_temp_dir: Path | None = None
+        effective_rule_bundle: RuleBundle = rule_bundle
+        active_overlay_hash: str | None = None
         try:
+            accessible_set = staging.model_accessible_files
+            sandbox = StagingFileSandbox(
+                staging.staging_dir, accessible_set, memory=memory, counter=self.read_counter
+            )
+
+            # --- Optional Stage 0: RECON (rule_overlay_mode == "auto" and not offline) ---
+            if self.settings.rule_overlay_mode == "auto" and not offline:
+                t_recon = time.monotonic_ns()
+                if gateway is None:
+                    gateway = TieredModelGateway(
+                        self.settings, target=resolved_target, offline=offline
+                    )
+                    owns_gateway = True
+                try:
+                    recon_pb_text, recon_pb_hash = load_recon_playbook(base_dir=base_dir)
+                except ArtifactValidationError as exc:
+                    self.last_overlay_summary = RuleOverlaySummary(
+                        status="FALLBACK_BASE",
+                        language=profile.name,
+                        fallback_reason=redact_log_text(f"RECON_PLAYBOOK_ERROR: {exc}")[:240],
+                    )
+                else:
+                    recon_agent = BoundedRepoReconAgent(
+                        gateway,
+                        max_steps=self.settings.recon_max_steps,
+                        max_readonly_calls_per_turn=self.settings.max_readonly_calls_per_turn,
+                        max_output_tokens=self.settings.max_output_tokens,
+                    )
+                    recon_outcome = recon_agent.run(
+                        staging=staging,
+                        sandbox=sandbox,
+                        base_bundle=rule_bundle,
+                        language=profile.name,
+                        playbook_text=recon_pb_text,
+                        playbook_hash=recon_pb_hash,
+                    )
+                    if (
+                        recon_outcome.status in {"APPLIED", "CACHE_HIT"}
+                        and recon_outcome.overlay is not None
+                        and not recon_outcome.overlay.is_empty()
+                    ):
+                        serialized_overlay = serialize_rule_overlay(recon_outcome.overlay)
+                        overlay_temp_dir = Path(tempfile.mkdtemp(prefix="yasa_overlay_"))
+                        (overlay_temp_dir / RULE_OVERLAY_FILENAME).write_text(
+                            serialized_overlay, encoding="utf-8"
+                        )
+                        merge_result = merge_rule_overlay(rule_bundle, recon_outcome.overlay)
+                        effective_rule_bundle = merge_result.bundle
+                        active_overlay_hash = merge_result.overlay_hash
+                        self.last_overlay_json = serialized_overlay
+                        self.last_overlay_summary = RuleOverlaySummary(
+                            status=recon_outcome.status,
+                            language=recon_outcome.overlay.language,
+                            sources_count=len(recon_outcome.overlay.sources),
+                            sinks_count=len(recon_outcome.overlay.sinks),
+                            sanitizers_count=len(recon_outcome.overlay.sanitizers),
+                            entrypoints_count=len(recon_outcome.overlay.entrypoints),
+                            skipped_entrypoints_count=len(merge_result.skipped_entrypoints),
+                            cache_hit=recon_outcome.cache_hit,
+                            overlay_hash=merge_result.overlay_hash,
+                            effective_rule_bundle_hash=merge_result.effective_rule_bundle_hash,
+                            model_used=recon_outcome.model_used,
+                        )
+                    else:
+                        self.last_overlay_summary = RuleOverlaySummary(
+                            status=recon_outcome.status,
+                            language=profile.name,
+                            cache_hit=recon_outcome.cache_hit,
+                            fallback_reason=recon_outcome.fallback_reason,
+                            model_used=recon_outcome.model_used,
+                        )
+                stage_timings["RECON"] = _elapsed_ms(t_recon)
+
             # --- Stage 2: SCAN ---
             t_scan = time.monotonic_ns()
+            bundle_override = effective_rule_bundle if active_overlay_hash is not None else None
             if shard_by_subdir:
                 scan_result = run_sharded_scan(
                     self.runner,
@@ -342,6 +455,7 @@ class AuditPipeline:
                     skip_binary_check=skip_binary_check,
                     yasa_version_override=yasa_version_override,
                     profile=profile,
+                    rule_bundle_override=bundle_override,
                 )
             else:
                 scan_result = self.runner.run_scan(
@@ -356,16 +470,13 @@ class AuditPipeline:
                     skip_binary_check=skip_binary_check,
                     yasa_version_override=yasa_version_override,
                     profile=profile,
+                    rule_bundle_override=bundle_override,
                 )
             stage_timings["SCAN"] = _elapsed_ms(t_scan)
 
             diagnostics = scan_result.diagnostics
             findings = list(scan_result.findings)
             scan_status = diagnostics.run_status
-            accessible_set = staging.model_accessible_files
-            sandbox = StagingFileSandbox(
-                staging.staging_dir, accessible_set, memory=memory, counter=self.read_counter
-            )
 
             # Non-recoverable non-timeout scan failure: never disguise as clean 0 findings
             if scan_status in {"CONFIG_ERROR", "ENGINE_ERROR", "INVALID_OUTPUT"}:
@@ -381,14 +492,14 @@ class AuditPipeline:
                     target_repo_name=target_name,
                     repo_fingerprint=staging.repo_fingerprint,
                     config_fingerprint=self.settings.config_fingerprint(),
-                    rule_manifest=scan_result.rule_manifest or rule_bundle.manifest,
+                    rule_manifest=scan_result.rule_manifest or effective_rule_bundle.manifest,
                     playbook_hashes=playbooks.hashes,
                     run_status=scan_status,
                     scan_diagnostics=diagnostics,
                     findings=[],
                     slices_summary=[],
                     verdicts=[],
-                    telemetry=self._empty_telemetry(stage_timings),
+                    telemetry=self._build_telemetry(gateway, stage_timings),
                 )
 
             # --- Channel B: 0-Token deterministic Sink fallback (timeout_only/auto/always/off) ---
@@ -420,7 +531,7 @@ class AuditPipeline:
             if run_fallback:
                 fb_res = scan_deterministic_sink_fallback(
                     sandbox,
-                    rule_bundle.merged_rules,
+                    effective_rule_bundle.merged_rules,
                     target_files=fb_target_files,
                     existing_channel_a=findings,
                     max_candidates=self.settings.max_fallback_candidates,
@@ -454,14 +565,14 @@ class AuditPipeline:
                     target_repo_name=target_name,
                     repo_fingerprint=staging.repo_fingerprint,
                     config_fingerprint=self.settings.config_fingerprint(),
-                    rule_manifest=scan_result.rule_manifest or rule_bundle.manifest,
+                    rule_manifest=scan_result.rule_manifest or effective_rule_bundle.manifest,
                     playbook_hashes=playbooks.hashes,
                     run_status="TIMED_OUT",
                     scan_diagnostics=diagnostics,
                     findings=[],
                     slices_summary=[],
                     verdicts=[],
-                    telemetry=self._empty_telemetry(stage_timings),
+                    telemetry=self._build_telemetry(gateway, stage_timings),
                 )
 
             # Confirmed 0 findings: short-circuit directly to REPORT with 0 LLM calls
@@ -469,6 +580,8 @@ class AuditPipeline:
             if not findings:
                 t_rep = time.monotonic_ns()
                 stage_timings["REPORT"] = _elapsed_ms(t_rep)
+                tel = self._build_telemetry(gateway, stage_timings)
+                zero_status: RunStatus = "PARTIAL" if tel.budget_tripped else scan_status
                 return AuditReport(
                     schema_version=SCHEMA_VERSION,
                     audit_mode=self.settings.audit_mode,
@@ -479,14 +592,14 @@ class AuditPipeline:
                     target_repo_name=target_name,
                     repo_fingerprint=staging.repo_fingerprint,
                     config_fingerprint=self.settings.config_fingerprint(),
-                    rule_manifest=scan_result.rule_manifest or rule_bundle.manifest,
+                    rule_manifest=scan_result.rule_manifest or effective_rule_bundle.manifest,
                     playbook_hashes=playbooks.hashes,
-                    run_status=scan_status,
+                    run_status=zero_status,
                     scan_diagnostics=diagnostics,
                     findings=[],
                     slices_summary=[],
                     verdicts=[],
-                    telemetry=self._empty_telemetry(stage_timings),
+                    telemetry=tel,
                 )
 
             # --- Stage 3: SLICE (with hop.snippet masking for non-accessible files) ---
@@ -515,17 +628,23 @@ class AuditPipeline:
             t_critic_total = 0
             t_verify_total = 0
             verdicts: list[AuditVerdict] = []
-            budget_exhausted = False
-            bundle_hash = (scan_result.rule_manifest or rule_bundle.manifest).rule_bundle_hash
-            extra_policy_parts = {
+            budget_exhausted = bool(gateway is not None and gateway.budget.budget_tripped)
+            bundle_hash = (
+                scan_result.rule_manifest or effective_rule_bundle.manifest
+            ).rule_bundle_hash
+            extra_policy_parts: dict[str, str] = {
                 "access_policy": ACCESS_POLICY_VERSION,
                 "verifier": VERIFIER_VERSION,
             }
+            overlay_cache_parts: dict[str, str] | None = None
+            if active_overlay_hash is not None:
+                extra_policy_parts["rule_overlay_hash"] = active_overlay_hash
+                overlay_cache_parts = {"rule_overlay_hash": active_overlay_hash}
 
             for finding in findings:
                 ctx_slice = slices_by_id[finding.finding_id]
                 finding_rule_hash = compute_finding_rule_hash(
-                    finding, rule_bundle.merged_rules, bundle_hash
+                    finding, effective_rule_bundle.merged_rules, bundle_hash
                 )
 
                 if offline:
@@ -653,6 +772,7 @@ class AuditPipeline:
                         playbook=playbooks.texts["critic"].strip(),
                         sandbox=sandbox,
                         cache_context=agent_cache,
+                        extra_cache_parts=overlay_cache_parts,
                     )
                     t_critic_total += outcome.critic_ns
                     t_verify_total += outcome.verify_ns
@@ -865,7 +985,7 @@ class AuditPipeline:
                 target_repo_name=target_name,
                 repo_fingerprint=staging.repo_fingerprint,
                 config_fingerprint=self.settings.config_fingerprint(),
-                rule_manifest=scan_result.rule_manifest or rule_bundle.manifest,
+                rule_manifest=scan_result.rule_manifest or effective_rule_bundle.manifest,
                 playbook_hashes=playbooks.hashes,
                 run_status=final_status,
                 scan_diagnostics=diagnostics,
@@ -875,6 +995,8 @@ class AuditPipeline:
                 telemetry=telemetry,
             )
         finally:
+            if overlay_temp_dir is not None:
+                shutil.rmtree(overlay_temp_dir, ignore_errors=True)
             if memory is not None:
                 memory.clear()
             if owns_gateway and gateway is not None:

@@ -7,7 +7,7 @@
 | 路径 | 类别 | 范围说明 |
 | --- | --- | --- |
 | [../README.md](../README.md) | 现行入口 | 安装、配置、CLI 命令、纯读取报告、版本政策、`feedback`/`stats` 与测试分组 |
-| [architecture.md](./architecture.md) | 架构历史快照（V2.0） | Change 1–4 现状与 Change 5 目标架构规划快照（现行增量见 `openspec/specs/`） |
+| [architecture.md](./architecture.md) | 系统架构（V3.0） | 截至 Change 9 的流水线架构图、Immutable Core 与 4 层权限隔离（含 Stage 0 `RECON` / `rule_overlay_v1`） |
 | [roadmap.md](./roadmap.md) | 历史路线图（V3.0） | Change 1–7 已归档里程碑记录 |
 | [benchmarks/change6_ablation_report.md](./benchmarks/change6_ablation_report.md) | 历史消融报告 | Change 6 14 对多文件基准实测对照报告 |
 | [benchmarks/change7_realworld_report.md](./benchmarks/change7_realworld_report.md) | 历史实测报告 | Change 7 `dulwich` 与 `claude-agent-acp` 实测对照数据 |
