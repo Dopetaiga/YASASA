@@ -469,3 +469,77 @@ def test_locator_serializes_expanded_fields_and_counts_fallback(tmp_path, monkey
     assert "ENVELOPE_LIMIT" in result.reasons and ("LINE_LIMIT" in result.reasons) == with_target
     assert len(result.observation_json) <= 4000
     assert json.loads(result.observation_json)["coverage"]["truncated"]
+
+
+def test_locator_sends_persona_final_step_hint_without_duplicate_user(tmp_path: Path) -> None:
+    repo = _make_multifile_ts_repo(tmp_path)
+    seen_messages: list[list[dict[str, Any]]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        seen_messages.append(body["messages"])
+        if len(seen_messages) == 1:
+            return _tool_reply(
+                [
+                    {
+                        "id": "r1",
+                        "type": "function",
+                        "function": {
+                            "name": "list_repo_files",
+                            "arguments": "{}",
+                        },
+                    }
+                ]
+            )
+        assert body["tool_choice"] == {"type": "function", "function": {"name": "submit_locations"}}
+        return _tool_reply(
+            [
+                {
+                    "id": "s_final",
+                    "type": "function",
+                    "function": {
+                        "name": "submit_locations",
+                        "arguments": json.dumps(
+                            {
+                                "targets": [
+                                    {
+                                        "path": "src/storage.ts",
+                                        "start_line": 3,
+                                        "end_line": 6,
+                                        "role": "sink",
+                                        "reason": "Reads asset from validated path",
+                                    }
+                                ],
+                                "summary": "Located readAsset in src/storage.ts.",
+                            }
+                        ),
+                    },
+                }
+            ]
+        )
+
+    settings = Settings(
+        fast=[Endpoint(base_url="http://127.0.0.1:3425/v1", model="mock-fast")],
+        strong=[Endpoint(base_url="http://127.0.0.1:3425/v1", model="mock-strong")],
+        cache_path=tmp_path / "hint.db",
+    )
+    with (
+        create_staging_view(repo, allowed_extensions=frozenset({".ts"})) as staging,
+        TieredModelGateway(
+            settings, transport=httpx.MockTransport(handler), sleep=lambda _: None
+        ) as gw,
+    ):
+        sandbox = StagingFileSandbox(staging.staging_dir, staging.model_accessible_files)
+        res = FastCodeLocator(gw, sandbox, max_steps=2).locate(
+            {"question": "Locate readAsset sink"},
+            parent_trust_domain=("http", "127.0.0.1", 3425),
+        )
+
+    assert res.ok is True
+    assert res.terminated_reason == "SUBMITTED"
+    assert res.attempted_turns == 2
+    assert [m["role"] for m in seen_messages[1]] == ["user", "assistant", "tool", "user"]
+    hint = seen_messages[1][-1]["content"]
+    assert "read-only tools are no longer available" in hint
+    assert "submit_locations" in hint
+    assert "empty `targets` list" in hint

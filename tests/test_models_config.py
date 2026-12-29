@@ -511,7 +511,7 @@ def test_language_profiles_detection_and_default_exclusions(tmp_path: Path) -> N
 
     s = load_config(cli={"language": "typescript"})
     assert s.language == "javascript"
-    for excl in ("node_modules", "dist", "build", ".next", "coverage"):
+    for excl in ("__tests__", "node_modules", "dist", "build", ".next", "coverage"):
         assert excl in s.excluded_dirs
 
     ts_repo = tmp_path / "ts_repo"

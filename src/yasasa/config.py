@@ -97,6 +97,7 @@ class Settings(BaseSettings):
     excluded_dirs: tuple[str, ...] = (
         "tests",
         "test",
+        "__tests__",
         "docs",
         ".venv",
         "__pycache__",

@@ -21,6 +21,7 @@ REQUIRED_EXCLUSIONS: tuple[str, ...] = (".git", ".yasa-cache")
 DEFAULT_EXCLUDED_DIRS: tuple[str, ...] = (
     "tests",
     "test",
+    "__tests__",
     "docs",
     ".venv",
     "__pycache__",

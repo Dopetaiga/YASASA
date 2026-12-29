@@ -350,6 +350,14 @@ class FastCodeLocator:
             tools_terminal_only=(submit_tool,),
             temperature=0.0,
             final_step_tool_choice={"type": "function", "function": {"name": "submit_locations"}},
+            final_step_prompt_hint=(
+                "This is the final step and read-only tools are no longer available. "
+                "Call `submit_locations` now with a concise `summary` and only the exact "
+                "`(path, start_line, end_line, role, reason)` targets already verified from "
+                "tool outputs (up to 6). Do not call any other tool, do not guess line numbers, "
+                "and submit an empty `targets` list with a factual summary if no target was "
+                "verified."
+            ),
             non_tool_prompt_hint=(
                 "Invoke a deterministic read-only tool or call `submit_locations`."
             ),

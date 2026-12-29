@@ -420,3 +420,86 @@ def test_python_dict_receiver_blacklist_suppresses_fastmcp_false_positives(
     assert hit_lines.isdisjoint({10, 11, 12, 13})
     assert hit_lines == {14, 15, 16, 17, 18, 19}
     assert all(f.cwe_tag == "CWE-918:SSRF" for f in res.findings)
+
+
+def test_python_dict_receiver_blacklist_suppresses_verifiers_and_tokens(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "py_verifiers_tokens"
+    (repo / "app").mkdir(parents=True)
+    (repo / "app" / "auth.py").write_text(
+        "\n".join(
+            [
+                "import httpx2",
+                "",
+                "class AuthService:",
+                "    async def verify(self, issuer, token, client, url):",
+                "        v = self._verifiers.get(issuer)",
+                "        t = self.tokens.get(token)",
+                "        r = await client.get(url)",
+                "        return v, t, r",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    rules = load_rule_bundle(
+        [default_rule_path_for_language("python")], base_dir=REPO_ROOT
+    ).merged_rules
+    with create_staging_view(repo, allowed_extensions=PYTHON_PROFILE.source_extensions) as staging:
+        sandbox = StagingFileSandbox(staging.staging_dir, staging.model_accessible_files)
+        res = scan_deterministic_sink_fallback(sandbox, rules, max_candidates=10)
+
+    hit_lines = {f.sink_line for f in res.findings}
+    assert hit_lines == {7}
+    assert all(f.cwe_tag == "CWE-918:SSRF" for f in res.findings)
+
+
+def test_dunder_tests_dir_excluded_by_default_and_deprioritized_when_staged(
+    tmp_path: Path,
+) -> None:
+    from yasasa.config import Settings
+    from yasasa.runner.staging import DEFAULT_EXCLUDED_DIRS
+
+    assert "__tests__" in Settings().excluded_dirs
+    assert "__tests__" in DEFAULT_EXCLUDED_DIRS
+
+    repo = tmp_path / "ts_dunder_tests"
+    (repo / "__tests__").mkdir(parents=True)
+    (repo / "packages" / "core" / "__tests__").mkdir(parents=True)
+    (repo / "src").mkdir(parents=True)
+    (repo / "__tests__" / "helpers.ts").write_text(
+        "import { exec } from 'child_process';\nexport function h(a: string) { exec(a); }\n",
+        encoding="utf-8",
+    )
+    (repo / "packages" / "core" / "__tests__" / "util.ts").write_text(
+        "import { exec } from 'child_process';\nexport function u(a: string) { exec(a); }\n",
+        encoding="utf-8",
+    )
+    (repo / "src" / "app.ts").write_text(
+        "import { exec } from 'child_process';\nexport function run(a: string) { exec(a); }\n",
+        encoding="utf-8",
+    )
+
+    rules = load_rule_bundle(
+        [default_rule_path_for_language("javascript")], base_dir=REPO_ROOT
+    ).merged_rules
+
+    # Default staging excludes __tests__ completely
+    with create_staging_view(
+        repo, allowed_extensions=JAVASCRIPT_PROFILE.source_extensions
+    ) as staging:
+        sandbox = StagingFileSandbox(staging.staging_dir, staging.model_accessible_files)
+        res_default = scan_deterministic_sink_fallback(sandbox, rules, max_candidates=10)
+    assert [f.sink_file for f in res_default.findings] == ["src/app.ts"]
+
+    # Even when excluded_dirs=() lets __tests__/ into staging, it is demoted below src/app.ts
+    with create_staging_view(
+        repo,
+        excluded_dirs=(),
+        allowed_extensions=JAVASCRIPT_PROFILE.source_extensions,
+    ) as staging:
+        sandbox = StagingFileSandbox(staging.staging_dir, staging.model_accessible_files)
+        res_forced = scan_deterministic_sink_fallback(sandbox, rules, max_candidates=1)
+    assert [f.sink_file for f in res_forced.findings] == ["src/app.ts"]

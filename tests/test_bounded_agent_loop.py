@@ -548,3 +548,200 @@ def test_attempts_timing_and_turn_replacement(tmp_path, monkeypatch):
         out = loop.run(initial_messages=[dict(role="user", content="test")], readonly_handler=abort)
         assert out.readonly_ms == 18 and out.attempted_turns == 1 and out.trace == []
         assert out.terminated_reason == "BUDGET_EXCEEDED"
+
+
+def test_bounded_loop_repairs_malformed_tool_args_json_once(tmp_path: Path) -> None:
+    # 1. Recoverable: malformed JSON on step 1 -> single repair turn -> valid submit on step 2
+    seen_recover: list[list[dict[str, Any]]] = []
+
+    def recover_handler(req: httpx.Request) -> httpx.Response:
+        msgs = json.loads(req.content.decode("utf-8"))["messages"]
+        seen_recover.append(msgs)
+        if len(seen_recover) == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": None,
+                                "tool_calls": [
+                                    {
+                                        "id": "bad_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "submit_result",
+                                            "arguments": '{"answer":"trunc',
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "good_2",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "submit_result",
+                                        "arguments": '{"answer":"fixed","score":7}',
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ]
+            },
+        )
+
+    with _make_gateway(tmp_path / "rec", recover_handler) as gw:
+        out = BoundedAgentLoop(gw, _loop_cfg(max_steps=2)).run(
+            initial_messages=[{"role": "user", "content": "start"}],
+            readonly_handler=_ok_handler,
+        )
+    assert out.terminated_reason == "SUBMITTED"
+    assert out.payload == _SampleSubmission(answer="fixed", score=7)
+    assert out.attempted_turns == 2
+    assert out.trace[0].status_code == "INVALID_TOOL_ARGS_JSON"
+    assert out.trace[0].ok is False
+    # Strict user/assistant alternation, malformed tool_calls omitted, final hint merged
+    assert [m["role"] for m in seen_recover[1]] == ["user", "assistant", "user"]
+    assert "tool_calls" not in seen_recover[1][1]
+    assert seen_recover[1][1]["content"] == "[Malformed tool call arguments omitted]"
+    assert "invalid JSON arguments" in seen_recover[1][2]["content"]
+    assert "Do not output placeholder text." in seen_recover[1][2]["content"]
+
+    # 2. Bounded: two consecutive malformed JSON turns -> PROTOCOL_ERROR (no 3rd call)
+    bad_calls = 0
+
+    def always_bad(_req: httpx.Request) -> httpx.Response:
+        nonlocal bad_calls
+        bad_calls += 1
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": f"bad_{bad_calls}",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "submit_result",
+                                        "arguments": '["not-an-object"]',
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ]
+            },
+        )
+
+    with _make_gateway(tmp_path / "exhaust", always_bad) as gw:
+        out2 = BoundedAgentLoop(gw, _loop_cfg(max_steps=4)).run(
+            initial_messages=[{"role": "user", "content": "start"}],
+            readonly_handler=_ok_handler,
+        )
+    assert bad_calls == 2
+    assert out2.terminated_reason == "PROTOCOL_ERROR"
+    assert out2.failure_class == "PROTOCOL"
+    assert out2.attempted_turns == 2
+
+    # 3. Last step malformed JSON -> immediate PROTOCOL_ERROR without retry
+    last_calls = 0
+
+    def last_bad(_req: httpx.Request) -> httpx.Response:
+        nonlocal last_calls
+        last_calls += 1
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "bad_last",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "submit_result",
+                                        "arguments": "{unclosed",
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ]
+            },
+        )
+
+    with _make_gateway(tmp_path / "last", last_bad) as gw:
+        out3 = BoundedAgentLoop(gw, _loop_cfg(max_steps=1)).run(
+            initial_messages=[{"role": "user", "content": "start"}],
+            readonly_handler=_ok_handler,
+        )
+    assert last_calls == 1
+    assert out3.terminated_reason == "PROTOCOL_ERROR"
+
+    # 4. Structural violation (mixed readonly + terminal with bad JSON) -> NO retry
+    mixed_calls = 0
+
+    def mixed_bad(_req: httpx.Request) -> httpx.Response:
+        nonlocal mixed_calls
+        mixed_calls += 1
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "m1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "inspect_item",
+                                        "arguments": "{bad",
+                                    },
+                                },
+                                {
+                                    "id": "m2",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "submit_result",
+                                        "arguments": '{"answer":"ok","score":1}',
+                                    },
+                                },
+                            ],
+                        }
+                    }
+                ]
+            },
+        )
+
+    with _make_gateway(tmp_path / "mixed_bad", mixed_bad) as gw:
+        out4 = BoundedAgentLoop(gw, _loop_cfg(max_steps=4)).run(
+            initial_messages=[{"role": "user", "content": "start"}],
+            readonly_handler=_ok_handler,
+        )
+    assert mixed_calls == 1
+    assert out4.terminated_reason == "PROTOCOL_ERROR"

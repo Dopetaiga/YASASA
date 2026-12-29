@@ -88,6 +88,7 @@ def detect_target_language(
     excluded_dirs: Sequence[str] = (
         "tests",
         "test",
+        "__tests__",
         "docs",
         ".venv",
         "__pycache__",
@@ -166,6 +167,7 @@ def resolve_language_profile(
     excluded_dirs: Sequence[str] = (
         "tests",
         "test",
+        "__tests__",
         "docs",
         ".venv",
         "__pycache__",
