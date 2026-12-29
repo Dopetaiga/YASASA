@@ -116,6 +116,8 @@ class ToolTraceStep(_ToolTraceStep[ToolName]):
     @field_validator("line_range", mode="before")
     @classmethod
     def normalize_trace_range(cls, value: Any, info: ValidationInfo) -> Any:
+        if info.mode == "json" and isinstance(value, list) and len(value) == 2:
+            return tuple(value)
         # Only the internal trace adapter uses text. The wire format requires a pair.
         if isinstance(value, str) and info.mode == "python" and info.context != "report":
             parsed = parse_line_range_tuple(value)

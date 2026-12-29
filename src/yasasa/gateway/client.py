@@ -2,9 +2,10 @@
 
 import re
 import time
-from collections.abc import Callable, Mapping, Sequence
-from contextlib import closing
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import closing, contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import TracebackType
 from typing import Any
@@ -15,6 +16,7 @@ from pydantic import BaseModel, ValidationError
 
 from ..config import Endpoint, Settings
 from ..models import combined_sha256
+from ..runtime_diagnostics import emit, next_id
 from .budget import BudgetTracker, Tier, Usage, estimate_messages_tokens
 from .cache import CacheContext, GatewayCache, GatewayResponse
 from .errors import BudgetExceededError, ModelGatewayError, SchemaValidationFailedError
@@ -46,6 +48,39 @@ def is_loopback_endpoint(endpoint: Endpoint) -> bool:
     return scheme in {"http", "https"} and host in _LOOPBACK_HOSTS
 
 
+def failure_class(reason: str) -> str:
+    if reason.startswith("HTTP 5"):
+        return "SERVER"
+    if reason.endswith("_FORBIDDEN"):
+        return "POLICY"
+    return {
+        "TIMEOUT": "TIMEOUT",
+        "CONNECTION_ERROR": "CONNECTION",
+        "HTTP 429": "RATE_LIMIT",
+        "TRUNCATED_RESPONSE": "LENGTH",
+        "EMPTY_RESPONSE": "EMPTY",
+        "INVALID_REQUEST": "INVALID_ARGUMENT",
+        "NON_JSON_RESPONSE": "PROTOCOL",
+        "INVALID_RESPONSE": "PROTOCOL",
+    }.get(reason, "OTHER")
+
+
+@dataclass
+class RequestTotals:
+    requests: int = 0
+    total_tokens: int = 0
+    estimated: int = 0
+    fallback: bool = False
+
+    @property
+    def usage_status(self) -> str:
+        if not self.requests:
+            return "none"
+        if self.estimated:
+            return "mixed" if self.estimated < self.requests else "estimated"
+        return "actual"
+
+
 class _EndpointFailure(Exception):
     def __init__(self, reason: str, *, retryable: bool = False):
         self.reason = reason
@@ -67,24 +102,24 @@ class ToolTurnResult:
 
 def _read_envelope(
     response: httpx.Response, *, allow_tool_calls: bool = False
-) -> tuple[object, str, list[dict[str, Any]], str]:
+) -> tuple[object, str, list[dict[str, Any]], str, str | None]:
     """Read usage, content, and optional OpenAI tool_calls even on partial/error replies."""
     status = response.status_code
     error = ""
     if not response.is_success:
         error = f"HTTP {status}"
     if not response.content.strip():
-        return None, "", [], error or "EMPTY_RESPONSE"
+        return None, "", [], error or "EMPTY_RESPONSE", None
     try:
         body = response.json()
     except (ValueError, RecursionError):
-        return None, "", [], error or "NON_JSON_RESPONSE"
+        return None, "", [], error or "NON_JSON_RESPONSE", None
     if not isinstance(body, dict):
-        return None, "", [], error or "INVALID_RESPONSE"
+        return None, "", [], error or "INVALID_RESPONSE", None
     choices = body.get("choices")
     choice = choices[0] if isinstance(choices, list) and choices else None
     if not isinstance(choice, dict):
-        return body.get("usage"), "", [], error or "EMPTY_RESPONSE"
+        return body.get("usage"), "", [], error or "EMPTY_RESPONSE", None
     message = choice.get("message")
     content = message.get("content") if isinstance(message, dict) else None
     if not isinstance(content, str):
@@ -97,7 +132,16 @@ def _read_envelope(
         error = error or "TRUNCATED_RESPONSE"
     if not content.strip() and not (allow_tool_calls and tool_calls):
         error = error or "EMPTY_RESPONSE"
-    return body.get("usage"), content, tool_calls, error
+    finish = choice.get("finish_reason")
+    if finish is not None and finish not in (
+        "stop",
+        "length",
+        "tool_calls",
+        "function_call",
+        "content_filter",
+    ):
+        finish = "other"
+    return body.get("usage"), content, tool_calls, error, finish
 
 
 class TieredModelGateway:
@@ -118,6 +162,7 @@ class TieredModelGateway:
         settings = settings.model_copy(deep=True)
         self._routes = {"fast": settings.fast, "strong": settings.strong}
         self._redact = Redactor([*settings.fast, *settings.strong])
+        self._totals: ContextVar[RequestTotals | None] = ContextVar("request_totals", default=None)
         self._max_output = settings.max_output_tokens
         self._allow_external_source_transfer = settings.allow_external_source_transfer
         self._offline = offline
@@ -128,6 +173,15 @@ class TieredModelGateway:
         path = settings.cache_path_for(target) if target is not None else settings.cache_path
         self.cache = GatewayCache(path)
         self._transport = transport if transport is not None else httpx.HTTPTransport()
+
+    @contextmanager
+    def measure_requests(self) -> Iterator[RequestTotals]:
+        totals = RequestTotals()
+        token = self._totals.set(totals)
+        try:
+            yield totals
+        finally:
+            self._totals.reset(token)
 
     def close(self) -> None:
         self._transport.close()
@@ -174,7 +228,11 @@ class TieredModelGateway:
             cleaned: dict[str, Any] = {}
             for k, v in msg.items():
                 if isinstance(v, str):
-                    cleaned[k] = self._redact.text(v)
+                    cleaned[k] = (
+                        self._redact.json_text(v)
+                        if k == "content" and msg.get("role") == "tool"
+                        else self._redact.text(v)
+                    )
                 elif k == "tool_calls" and isinstance(v, list):
                     cleaned_calls = []
                     for tc in v:
@@ -231,6 +289,9 @@ class TieredModelGateway:
         messages: Messages,
         params: dict[str, Any],
         *,
+        retry_index: int = 0,
+        call_id: int,
+        fallback_index: int,
         contains_source: bool = True,
         tools: Sequence[Mapping[str, Any]] | None = None,
         tool_choice: Any = None,
@@ -264,13 +325,15 @@ class TieredModelGateway:
 
         prompt_tokens = estimate_messages_tokens(safe_messages, tools)
         usage = Usage.from_response(None, prompt_tokens, "")
+        finish = None
+        failure = "OTHER"
         reserved = self.budget.reserve(prompt_tokens, int(params["max_tokens"]))
         try:
             # Client.send logs full URLs at INFO, including private query parameters.
             # Use the transport directly and close streaming responses on every path.
             with closing(self._transport.handle_request(request)) as response:
                 response.read()
-                raw_usage, content, tool_calls, error = _read_envelope(
+                raw_usage, content, tool_calls, error, finish = _read_envelope(
                     response, allow_tool_calls=allow_tool_calls
                 )
                 usage = Usage.from_response(
@@ -279,17 +342,44 @@ class TieredModelGateway:
                     tool_calls if (allow_tool_calls and tool_calls) else content,
                 )
                 if error:
+                    failure = failure_class(error)
                     status = response.status_code
                     raise _EndpointFailure(error, retryable=status == 429 or 500 <= status < 600)
+                failure = None
+                usage = replace(usage, is_retry=retry_index > 0)
                 return content, tool_calls, usage
         except httpx.TimeoutException:
+            failure = "TIMEOUT"
             raise _EndpointFailure("TIMEOUT", retryable=True) from None
         except (httpx.TransportError, OSError):
+            failure = "CONNECTION"
             raise _EndpointFailure("CONNECTION_ERROR", retryable=True) from None
         except httpx.HTTPError:
+            failure = "PROTOCOL"
             raise _EndpointFailure("INVALID_RESPONSE") from None
         finally:
+            if retry_index and not usage.is_retry:
+                usage = replace(usage, is_retry=True)
             self.budget.settle(tier, reserved, usage)
+            if (totals := self._totals.get()) is not None:
+                totals.requests += 1
+                totals.total_tokens += usage.total_tokens
+                totals.estimated += int(usage.estimated)
+                totals.fallback |= fallback_index > 0
+            emit(
+                "requests",
+                call_id=call_id,
+                tier=tier,
+                retry_index=retry_index,
+                fallback_index=fallback_index,
+                max_output_tokens=params["max_tokens"],
+                finish_reason=finish,
+                failure_class=failure,
+                prompt_tokens=usage.prompt_tokens,
+                total_tokens=usage.total_tokens,
+                usage_status="estimated" if usage.estimated else "actual",
+                cached_tokens=usage.cached_tokens,
+            )
 
     def _send_with_retries(
         self,
@@ -298,6 +388,8 @@ class TieredModelGateway:
         messages: Messages,
         params: dict[str, Any],
         *,
+        call_id: int,
+        fallback_index: int,
         contains_source: bool = True,
         tools: Sequence[Mapping[str, Any]] | None = None,
         tool_choice: Any = None,
@@ -311,6 +403,9 @@ class TieredModelGateway:
                     endpoint,
                     messages,
                     params,
+                    call_id=call_id,
+                    retry_index=attempt,
+                    fallback_index=fallback_index,
                     contains_source=contains_source,
                     tools=tools,
                     tool_choice=tool_choice,
@@ -332,6 +427,8 @@ class TieredModelGateway:
                     endpoint,
                     [{"role": "user", "content": "Reply OK"}],
                     {"max_tokens": min(self._max_output, 16)},
+                    call_id=next_id("call"),
+                    fallback_index=0,
                     contains_source=False,
                 )
             except (_EndpointFailure, BudgetExceededError) as error:
@@ -350,6 +447,12 @@ class TieredModelGateway:
             return list(routes)
         return [ep for ep in routes if endpoint_trust_domain(ep) == trust_domain]
 
+    def effective_output_limit(self, max_output_tokens: int | None = None) -> int:
+        limit = self._max_output if max_output_tokens is None else max_output_tokens
+        if type(limit) is not int or limit <= 0:
+            raise ValueError("max_output_tokens must be a positive integer")
+        return limit
+
     def call_with_tools(
         self,
         tier: Tier,
@@ -363,9 +466,7 @@ class TieredModelGateway:
         required_trust_domain: tuple[str, str, int] | None = None,
     ) -> ToolTurnResult:
         """Send one OpenAI Chat Completions turn with tools and trust-domain isolation."""
-        limit = self._max_output if max_output_tokens is None else max_output_tokens
-        if type(limit) is not int or limit <= 0:
-            raise ValueError("max_output_tokens must be a positive integer")
+        limit = self.effective_output_limit(max_output_tokens)
         params: dict[str, Any] = {"max_tokens": limit}
         if temperature is not None:
             if not 0 <= temperature <= 2:
@@ -414,7 +515,8 @@ class TieredModelGateway:
 
         failures: list[tuple[str, str]] = []
         msg_list = [dict(m) for m in messages]
-        for idx in candidate_indices:
+        call_id = next_id("call")
+        for fallback_index, idx in enumerate(candidate_indices):
             endpoint = routes[idx]
             try:
                 content, tool_calls, usage = self._send_with_retries(
@@ -422,6 +524,8 @@ class TieredModelGateway:
                     endpoint,
                     msg_list,
                     params,
+                    call_id=call_id,
+                    fallback_index=fallback_index,
                     contains_source=True,
                     tools=tools,
                     tool_choice=tool_choice,
@@ -453,8 +557,12 @@ class TieredModelGateway:
         """Redact, re-validate, and persist a post-verification structured payload."""
         serialized = data.model_dump_json(by_alias=True)
         clean = self._redact.json_text(serialized)
-        type(data).model_validate_json(clean, strict=True)
-        self.cache.store_validated(cache_key, clean, usage)
+        try:
+            type(data).model_validate_json(clean, strict=True)
+        except ValidationError as error:
+            self.cache.invalid_write("CRITIC", error)
+            return
+        self.cache.store_validated(cache_key, clean, usage, stage="CRITIC")
 
     def call_structured[T: BaseModel](
         self,
@@ -470,9 +578,7 @@ class TieredModelGateway:
         store_in_cache: bool = True,
     ) -> GatewayResponse[T]:
         """Omit cache_context for uncached calls. Supply target when auditing a directory."""
-        limit = self._max_output if max_output_tokens is None else max_output_tokens
-        if type(limit) is not int or limit <= 0:
-            raise ValueError("max_output_tokens must be a positive integer")
+        limit = self.effective_output_limit(max_output_tokens)
         params: dict[str, Any] = {"max_tokens": limit}
         if temperature is not None:
             if not 0 <= temperature <= 2:
@@ -487,6 +593,7 @@ class TieredModelGateway:
 
         failures: list[tuple[str, str]] = []
         repairs = 0
+        call_id = next_id("call")
         for ep_idx, endpoint in enumerate(self._routes[tier]):
             model = self._redact.text(endpoint.model)
             ep_identity = self.endpoint_identity(endpoint)
@@ -500,7 +607,7 @@ class TieredModelGateway:
                     if extra_cache_parts:
                         cache_inputs.append(dict(extra_cache_parts))
                     key = cache_context.key(ep_identity, combined_sha256(*cache_inputs))
-                    cached = self.cache.get(key, schema, model)
+                    cached = self.cache.get(key, schema, model, stage=cache_context.stage)
                     if cached is not None:
                         return cached
                 try:
@@ -509,6 +616,8 @@ class TieredModelGateway:
                         endpoint,
                         messages,
                         params,
+                        call_id=call_id,
+                        fallback_index=ep_idx,
                         contains_source=True,
                     )
                 except _EndpointFailure as error:
@@ -533,6 +642,7 @@ class TieredModelGateway:
                             feedback, (*failures, (self._label(endpoint), "INVALID_SCHEMA"))
                         ) from None
                     repairs += 1
+                    call_id = next_id("call")
                     messages.append({"role": "assistant", "content": self._redact.json_text(raw)})
                     messages.append(
                         {
@@ -543,7 +653,7 @@ class TieredModelGateway:
                     continue
 
                 if store_in_cache and key is not None:
-                    self.cache._store_validated(key, clean, usage)
+                    self.cache.store_validated(key, clean, usage, stage=cache_context.stage)
                 return GatewayResponse(
                     data,
                     model,

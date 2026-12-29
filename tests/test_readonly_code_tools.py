@@ -184,3 +184,54 @@ def test_turn_protocol_validation_rejects_excess_duplicate_and_mixed_submit() ->
     bad_json = [{"id": "c1", "function": {"name": "list_repo_files", "arguments": "{bad"}}]
     with pytest.raises(TurnProtocolError, match="Malformed JSON"):
         ToolDispatcher.validate_turn_calls(bad_json)
+
+
+def test_escaped_envelope_boundary_and_multiple_reasons(tmp_path):
+    sandbox = StagingFileSandbox(tmp_path, ["sample.py"])
+
+    def run(text):
+        (tmp_path / "sample.py").write_text(text)
+        return ToolDispatcher(
+            sandbox, redact_text=lambda s: s.replace("sensitive", "[REDACTED]")
+        ).execute_readonly(
+            step_index=1,
+            tool_call_id="x",
+            tool_name="read_file_lines",
+            arguments=dict(file_path="sample.py", start_line=1, end_line=121),
+        )
+
+    special = 'sensitive"\\\t中文'
+    overhead = len(run(special).observation_json)
+    exact = special + "a" * (4000 - overhead)
+    good = run(exact)
+    assert len(good.observation_json) == 4000 and not good.reasons
+    assert "sensitive" not in good.observation_json
+    over = run(exact + "a")
+    assert over.reasons == ("ENVELOPE_LIMIT",)
+    long = run('"' * 4001 + "\nline" * 120)
+    assert set(long.reasons) == {"LINE_LIMIT", "CHAR_LIMIT", "ENVELOPE_LIMIT"}
+    for result in [over, long]:
+        assert len(result.observation_json) <= 4000
+        assert (
+            json.loads(result.observation_json)["status_code"]
+            == result.trace_step.status_code
+            == "TRUNCATED"
+        )
+
+
+def test_symbol_delivery_measures_redacted_fields(tmp_path):
+    (tmp_path / "sample.py").write_text('def sample():\n    return "EXPAND"\n')
+    dispatcher = ToolDispatcher(
+        StagingFileSandbox(tmp_path, ["sample.py"]),
+        redact_text=lambda text: text.replace("EXPAND", '"\\' * 2500),
+    )
+    out = dispatcher.execute_readonly(
+        step_index=1,
+        tool_call_id="id",
+        tool_name="read_symbol_definition",
+        arguments=dict(file_path="sample.py", symbol="sample"),
+    )
+    payload = json.loads(out.observation_json)
+    assert payload["definitions"][0]["truncated"] and len(out.observation_json) <= 4000
+    assert payload["status_code"] == out.trace_step.status_code == "TRUNCATED"
+    assert "CHAR_LIMIT" in out.reasons

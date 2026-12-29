@@ -668,8 +668,8 @@ def test_elapsed_monotonic_clock_across_commands(
         encoding="utf-8",
     )
 
-    clock = [100.0]
-    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    clock = [100_000_000_000]
+    monkeypatch.setattr(time, "monotonic_ns", lambda: clock[0])
 
     json_writes: list[Path] = []
     display_done = False
@@ -680,10 +680,10 @@ def test_elapsed_monotonic_clock_across_commands(
         dst_path = Path(dst)
         if dst_path.name.endswith(".json") and dst_path.name != "round.json":
             json_writes.append(dst_path)
-            clock[0] += 0.005
+            clock[0] += 5_000_000
         elif not display_done:
             display_done = True
-            clock[0] += 0.200
+            clock[0] += 200_000_000
         real_replace(src, dst)
 
     monkeypatch.setattr(os, "replace", timed_replace)
@@ -699,7 +699,7 @@ def test_elapsed_monotonic_clock_across_commands(
         )
 
         def fake_audit_run(_self, *_a, **_k):
-            clock[0] += 1.000
+            clock[0] += 1_000_000_000
             return rep_audit
 
         monkeypatch.setattr(cli_mod.AuditPipeline, "run", fake_audit_run)
@@ -718,7 +718,7 @@ def test_elapsed_monotonic_clock_across_commands(
         )
 
         def fake_eval_run(*_a, **_k):
-            clock[0] += 1.000
+            clock[0] += 1_000_000_000
             return rep_eval
 
         monkeypatch.setattr(cli_mod, "run_benchmark_evaluation", fake_eval_run)
@@ -737,7 +737,7 @@ def test_elapsed_monotonic_clock_across_commands(
         )
 
         def fake_evo_run(*_a, **_k):
-            clock[0] += 1.000
+            clock[0] += 1_000_000_000
             return rep_evo
 
         monkeypatch.setattr(cli_mod, "run_controlled_evolution", fake_evo_run)

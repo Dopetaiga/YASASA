@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt, model_validator
@@ -17,7 +17,7 @@ from ..agent import (
     BoundedAgentLoop,
 )
 from ..gateway import BudgetExceededError, TieredModelGateway
-from ..security import RedactionError
+from ..runtime_diagnostics import emit, scope
 from .code_tools import ToolDispatcher, get_openai_tool_schemas
 from .sandbox import MAX_TOOL_OUTPUT_CHARS, SandboxAccessError, StagingFileSandbox
 
@@ -74,7 +74,14 @@ class FastLocatorResult:
     truncated: bool
     degraded: bool
     used_fallback_or_mixed: bool
-    elapsed_ms: int
+    elapsed_ms: int = 0
+    reasons: tuple[str, ...] = ()
+    attempted_turns: int = 0
+    terminated_reason: str | None = None
+    failure_class: str | None = None
+    requests: int = 0
+    total_tokens: int = 0
+    usage_status: str = "none"
 
 
 def _submit_locations_schema() -> dict[str, Any]:
@@ -97,17 +104,17 @@ def _re_slice_verified_targets(
     *,
     max_snippets: int,
     redact_text: Any,
-) -> tuple[list[dict[str, Any]], int, bool]:
+) -> tuple[list[dict[str, Any]], int, list[str]]:
     """Re-read ground-truth lines from StagingFileSandbox; discard invalid or sensitive targets."""
     snippets: list[dict[str, Any]] = []
     dropped = 0
-    truncated = False
+    reasons = []
     deadline = sandbox.new_deadline()
     seen_spans: set[tuple[str, int, int]] = set()
 
     for target in targets:
         if len(snippets) >= max_snippets:
-            truncated = True
+            reasons.append("ITEM_LIMIT")
             break
         try:
             norm_path, text, _ = sandbox.read_text(target.path, deadline=deadline)
@@ -123,7 +130,7 @@ def _re_slice_verified_targets(
 
         clamped_end = min(target.end_line, target.start_line + MAX_LOCATOR_SNIPPET_LINES - 1)
         if clamped_end < target.end_line:
-            truncated = True
+            reasons.append("LINE_LIMIT")
 
         span_key = (norm_path, target.start_line, clamped_end)
         if span_key in seen_spans:
@@ -137,7 +144,7 @@ def _re_slice_verified_targets(
         clean_reason = redact_text(target.reason)
         snippets.append(
             {
-                "path": norm_path,
+                "path": redact_text(norm_path),
                 "start_line": target.start_line,
                 "end_line": clamped_end,
                 "role": target.role,
@@ -146,7 +153,7 @@ def _re_slice_verified_targets(
             }
         )
 
-    return snippets, dropped, truncated
+    return snippets, dropped, reasons
 
 
 class FastCodeLocator:
@@ -158,6 +165,7 @@ class FastCodeLocator:
         sandbox: StagingFileSandbox,
         *,
         max_steps: int = 4,
+        max_output_tokens: int | None = None,
         max_readonly_calls_per_turn: int = 8,
     ) -> None:
         if not 1 <= max_steps <= 6:
@@ -167,8 +175,10 @@ class FastCodeLocator:
         self.gateway = gateway
         self.sandbox = sandbox
         self.max_steps = max_steps
+        self.max_output_tokens = max_output_tokens
         self.max_readonly_calls_per_turn = max_readonly_calls_per_turn
 
+    @scope("locator")
     def locate(
         self,
         arguments: dict[str, Any],
@@ -176,23 +186,50 @@ class FastCodeLocator:
         parent_trust_domain: tuple[str, str, int] | None,
     ) -> FastLocatorResult:
         """Execute depth=1 bounded fast-tier search and return kernel-verified code snippets."""
-        started = time.monotonic()
+        started = time.monotonic_ns()
+        with self.gateway.measure_requests() as totals:
+            result = self._locate(arguments, parent_trust_domain=parent_trust_domain)
+        result = replace(
+            result,
+            requests=totals.requests,
+            total_tokens=totals.total_tokens,
+            usage_status=totals.usage_status,
+            elapsed_ms=(time.monotonic_ns() - started) // 1_000_000,
+            used_fallback_or_mixed=totals.fallback or result.used_fallback_or_mixed,
+        )
+        emit(
+            "locators",
+            attempted_turns=result.attempted_turns,
+            requests=result.requests,
+            total_tokens=result.total_tokens,
+            usage_status=result.usage_status,
+            elapsed_ms=result.elapsed_ms,
+            degraded=result.degraded,
+            used_fallback_or_mixed=result.used_fallback_or_mixed,
+            terminated_reason=result.terminated_reason,
+            failure_class=result.failure_class,
+        )
+        if result.terminated_reason == "BUDGET_EXCEEDED":
+            raise BudgetExceededError("Budget exceeded inside fast locator")
+        return result
 
+    def _locate(
+        self,
+        arguments: dict[str, Any],
+        *,
+        parent_trust_domain: tuple[str, str, int] | None,
+    ) -> FastLocatorResult:
         raw_question = arguments.get("question")
         if not isinstance(raw_question, str) or len(raw_question.strip()) < 3:
             return self._error_result(
                 "INVALID_ARGUMENT",
                 "question must be a non-empty string (>= 3 chars)",
-                started=started,
-                degraded=False,
             )
         question = raw_question.strip()
         if len(question) > MAX_LOCATOR_QUESTION_CHARS:
             return self._error_result(
                 "INVALID_ARGUMENT",
                 f"question exceeds {MAX_LOCATOR_QUESTION_CHARS} characters",
-                started=started,
-                degraded=False,
             )
 
         raw_max = arguments.get("max_snippets", MAX_LOCATOR_SNIPPETS)
@@ -200,8 +237,6 @@ class FastCodeLocator:
             return self._error_result(
                 "INVALID_ARGUMENT",
                 f"max_snippets must be an integer between 1 and {MAX_LOCATOR_SNIPPETS}",
-                started=started,
-                degraded=False,
             )
 
         validated_seeds: list[str] = []
@@ -211,16 +246,12 @@ class FastCodeLocator:
                 return self._error_result(
                     "INVALID_ARGUMENT",
                     "seed_paths must be a list of at most 8 relative paths",
-                    started=started,
-                    degraded=False,
                 )
             for item in raw_seeds:
                 if not isinstance(item, str):
                     return self._error_result(
                         "INVALID_ARGUMENT",
                         "Each seed_paths entry must be a string",
-                        started=started,
-                        degraded=False,
                     )
                 try:
                     validated_seeds.append(self.sandbox.normalize_allowed_path(item))
@@ -228,8 +259,6 @@ class FastCodeLocator:
                     return self._error_result(
                         exc.status_code,
                         str(exc),
-                        started=started,
-                        degraded=False,
                     )
 
         # Enforce same normalized trust domain as parent strong endpoint (never reuse strong index)
@@ -237,7 +266,6 @@ class FastCodeLocator:
         if not matching_fast:
             return self._unavailable_result(
                 "NO_SAME_TRUST_DOMAIN_FAST_ENDPOINT",
-                started=started,
                 sub_steps=0,
                 scanned_files=0,
             )
@@ -265,6 +293,7 @@ class FastCodeLocator:
                 tool_call_id=call_id,
                 tool_name=tool_name,
                 arguments=tool_args,
+                trust_domain=sub_loop.active_trust_domain,
             )
             st = outcome.trace_step
             if st.target_path:
@@ -283,6 +312,7 @@ class FastCodeLocator:
                     truncated=st.truncated,
                     duplicate_suppressed=st.duplicate_suppressed,
                     elapsed_ms=st.elapsed_ms,
+                    reasons=outcome.reasons,
                 ),
             )
 
@@ -311,6 +341,7 @@ class FastCodeLocator:
 
         sub_cfg = AgentLoopConfig(
             tier="fast",
+            max_output_tokens=self.max_output_tokens,
             max_steps=self.max_steps,
             readonly_tool_names=_LOCATOR_READONLY_TOOLS,
             terminal_tool_name="submit_locations",
@@ -328,30 +359,26 @@ class FastCodeLocator:
         )
         sub_loop = BoundedAgentLoop(self.gateway, sub_cfg)
 
-        try:
-            sub_out = sub_loop.run(
-                initial_messages=initial_messages,
-                readonly_handler=_handle_sub_readonly,
-                verifier_hook=None,
-            )
-        except RedactionError:
-            raise
-
-        sub_steps_used = max((s.step_index for s in sub_out.trace), default=0)
-        if sub_out.terminated_reason == "BUDGET_EXCEEDED":
-            # Propagate upward so parent BoundedAgentLoop closes out as BUDGET_EXCEEDED
-            raise BudgetExceededError(sub_out.error_reason or "Budget exceeded inside fast locator")
-
+        sub_out = sub_loop.run(
+            initial_messages=initial_messages,
+            readonly_handler=_handle_sub_readonly,
+            verifier_hook=None,
+        )
+        sub_steps_used = sub_out.attempted_turns
         if sub_out.terminated_reason != "SUBMITTED" or sub_out.payload is None:
-            return self._unavailable_result(
-                sub_out.terminated_reason,
-                started=started,
-                sub_steps=sub_steps_used,
-                scanned_files=len(touched_files),
+            return replace(
+                self._unavailable_result(
+                    sub_out.terminated_reason,
+                    sub_steps=sub_steps_used,
+                    scanned_files=len(touched_files),
+                ),
+                terminated_reason=sub_out.terminated_reason,
+                failure_class=sub_out.failure_class,
+                attempted_turns=sub_steps_used,
             )
 
         # Kernel ground-truth re-slicing (never trust LLM-quoted code or unverified line numbers!)
-        snippets, dropped, truncated = _re_slice_verified_targets(
+        snippets, dropped, reasons = _re_slice_verified_targets(
             self.sandbox,
             sub_out.payload.targets,
             max_snippets=raw_max,
@@ -360,7 +387,8 @@ class FastCodeLocator:
         summary_clean = self.gateway.redact_text(sub_out.payload.summary)
 
         # Keep serialized JSON strictly <= MAX_TOOL_OUTPUT_CHARS without ever breaking JSON!
-        while snippets:
+        while True:
+            truncated = bool(reasons)
             payload_obj = {
                 "ok": True,
                 "status_code": "TRUNCATED" if truncated else "OK",
@@ -373,10 +401,13 @@ class FastCodeLocator:
                 },
                 "snippets": snippets,
             }
-            encoded = self.gateway.redact_text(json.dumps(payload_obj, ensure_ascii=False))
+            encoded = json.dumps(payload_obj, ensure_ascii=False)
             if len(encoded) <= MAX_TOOL_OUTPUT_CHARS:
                 break
-            truncated = True
+            reasons.append("ENVELOPE_LIMIT")
+            if not snippets:
+                summary_clean = summary_clean[: len(summary_clean) // 2]
+                continue
             # First shrink the longest code block; if still too large, drop the last snippet
             longest_idx = max(range(len(snippets)), key=lambda i: len(snippets[i]["code"]))
             if len(snippets[longest_idx]["code"]) > 400:
@@ -386,21 +417,6 @@ class FastCodeLocator:
                 )
             else:
                 snippets.pop()
-        else:
-            payload_obj = {
-                "ok": True,
-                "status_code": "TRUNCATED" if truncated else "OK",
-                "summary": summary_clean[:300],
-                "coverage": {
-                    "sub_steps_used": sub_steps_used,
-                    "scanned_files_count": len(touched_files),
-                    "truncated": truncated,
-                    "dropped_invalid_targets": dropped,
-                },
-                "snippets": [],
-            }
-            encoded = self.gateway.redact_text(json.dumps(payload_obj, ensure_ascii=False))
-
         # Check whether the sub-loop fell back away from the first matching same-domain fast route
         first_matching_idx = next(
             (
@@ -413,7 +429,6 @@ class FastCodeLocator:
         used_fallback_or_mixed = bool(
             sub_out.mixed_model or sub_out.pinned_endpoint_index != first_matching_idx
         )
-        elapsed = max(0, int((time.monotonic() - started) * 1000))
         return FastLocatorResult(
             ok=True,
             status_code="TRUNCATED" if truncated else "OK",
@@ -422,16 +437,15 @@ class FastCodeLocator:
             truncated=truncated,
             degraded=False,
             used_fallback_or_mixed=used_fallback_or_mixed,
-            elapsed_ms=elapsed,
+            reasons=tuple(dict.fromkeys(reasons)),
+            attempted_turns=sub_steps_used,
+            terminated_reason="SUBMITTED",
         )
 
     def _error_result(
         self,
         status_code: str,
         message: str,
-        *,
-        started: float,
-        degraded: bool,
     ) -> FastLocatorResult:
         obs = json.dumps(
             {"ok": False, "status_code": status_code, "message": message, "snippets": []},
@@ -443,16 +457,15 @@ class FastCodeLocator:
             observation_json=obs,
             item_count=0,
             truncated=False,
-            degraded=degraded,
-            used_fallback_or_mixed=degraded,
-            elapsed_ms=max(0, int((time.monotonic() - started) * 1000)),
+            degraded=False,
+            used_fallback_or_mixed=False,
+            failure_class="INVALID_ARGUMENT" if status_code == "INVALID_ARGUMENT" else "POLICY",
         )
 
     def _unavailable_result(
         self,
         reason: str,
         *,
-        started: float,
         sub_steps: int,
         scanned_files: int,
     ) -> FastLocatorResult:
@@ -465,7 +478,7 @@ class FastCodeLocator:
                 "coverage": {
                     "sub_steps_used": sub_steps,
                     "scanned_files_count": scanned_files,
-                    "truncated": True,
+                    "truncated": False,
                     "dropped_invalid_targets": 0,
                 },
                 "snippets": [],
@@ -477,8 +490,8 @@ class FastCodeLocator:
             status_code="LOCATOR_UNAVAILABLE",
             observation_json=obs,
             item_count=0,
-            truncated=True,
+            truncated=False,
             degraded=True,
-            used_fallback_or_mixed=True,
-            elapsed_ms=max(0, int((time.monotonic() - started) * 1000)),
+            used_fallback_or_mixed=False,
+            failure_class="NO_SAME_DOMAIN",
         )

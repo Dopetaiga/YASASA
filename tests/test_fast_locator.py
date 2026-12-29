@@ -383,3 +383,89 @@ def test_critic_with_locator_budget_propagation_degradation_and_cache_isolation(
             agent.investigate(
                 finding=finding, prompt="Analyze finding", sandbox=sandbox, cache_context=cache_ctx
             )
+
+
+def test_locator_failures_report_actual_turns_and_settlements(tmp_path):
+    from yasasa.gateway import BudgetExceededError
+    from yasasa.runtime_diagnostics import DiagnosticsCollector, capture, scope
+
+    ep = Endpoint(base_url="http://localhost/v1", model="fast")
+    settings = Settings(fast=[ep], cache_path=tmp_path / "gw.db", max_llm_calls=3)
+    requests = 0
+
+    def handler(req):
+        nonlocal requests
+        requests += 1
+        if requests == 2:
+            raise httpx.ReadTimeout("private")
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": "no submission"}}],
+                "usage": {"total_tokens": 10},
+            },
+        )
+
+    data = DiagnosticsCollector("audit")
+    with (
+        capture(data),
+        scope("session"),
+        TieredModelGateway(settings, transport=httpx.MockTransport(handler), max_retries=0) as gw,
+    ):
+        loc = FastCodeLocator(gw, StagingFileSandbox(tmp_path, []))
+        result = loc.locate({"question": "sample"}, parent_trust_domain=("http", "elsewhere", 80))
+        assert result.degraded and not result.used_fallback_or_mixed and not result.truncated
+        assert (
+            result.failure_class == "NO_SAME_DOMAIN"
+            and result.requests == result.attempted_turns == 0
+        )
+        args = dict(arguments={"question": "sample"}, parent_trust_domain=("http", "localhost", 80))
+        failed = loc.locate(**args)
+        assert failed.failure_class == "TIMEOUT" and failed.attempted_turns == failed.requests == 2
+        assert failed.usage_status == "mixed" and failed.total_tokens == gw.budget.settled_tokens
+        assert not json.loads(failed.observation_json)["coverage"]["truncated"]
+        with pytest.raises(BudgetExceededError):
+            loc.locate(**args)
+        budget = data.records["locators"][-1]
+        assert budget.requests == 1 and budget.total_tokens == 10 and budget.attempted_turns == 2
+        assert budget.terminated_reason == "BUDGET_EXCEEDED"
+        assert len(data.records["requests"]) == 3
+
+
+@pytest.mark.parametrize("with_target", [False, True])
+def test_locator_serializes_expanded_fields_and_counts_fallback(tmp_path, monkeypatch, with_target):
+    primary = Endpoint(base_url="http://localhost/v1", model="p")
+    backup = Endpoint(base_url="http://localhost/v2", model="q")
+    settings = Settings(fast=[primary, backup], cache_path=tmp_path / "a.db")
+    (tmp_path / "a.py").write_text("line\n" * 41)
+    targets = (
+        [dict(path="a.py", start_line=1, end_line=41, role="context", reason="fixed")]
+        if with_target
+        else []
+    )
+
+    def handler(req):
+        if json.loads(req.content)["model"] == "p":
+            return httpx.Response(500)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {"message": {"content": json.dumps({"targets": targets, "summary": "EXPAND"})}}
+                ]
+            },
+        )
+
+    with TieredModelGateway(settings, transport=httpx.MockTransport(handler), max_retries=0) as gw:
+        redact = gw.redact_text
+        monkeypatch.setattr(
+            gw, "redact_text", lambda text: redact(text).replace("EXPAND", '"\\' * 3000)
+        )
+        loc = FastCodeLocator(gw, StagingFileSandbox(tmp_path, ["a.py"]))
+        result = loc.locate(dict(question="sample"), parent_trust_domain=("http", "localhost", 80))
+    assert result.used_fallback_or_mixed and result.requests == 2 and result.attempted_turns == 1
+    assert result.terminated_reason == "SUBMITTED" and not result.degraded
+    assert result.status_code == "TRUNCATED" and result.truncated
+    assert "ENVELOPE_LIMIT" in result.reasons and ("LINE_LIMIT" in result.reasons) == with_target
+    assert len(result.observation_json) <= 4000
+    assert json.loads(result.observation_json)["coverage"]["truncated"]

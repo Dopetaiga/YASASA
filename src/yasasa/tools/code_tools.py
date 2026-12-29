@@ -16,6 +16,7 @@ from ..jsts_lexer import (
     resolve_jsts_import_candidates,
 )
 from ..models import ToolTraceStep
+from .runtime_memory import Domain, ReadProbe
 from .sandbox import (
     MAX_TOOL_OUTPUT_CHARS,
     SandboxAccessError,
@@ -443,10 +444,29 @@ class ToolDispatchOutcome:
     tool_name: str
     observation_json: str
     trace_step: ToolTraceStep
+    reasons: tuple[str, ...] = ()
 
 
 class TurnProtocolError(ValueError):
     """Raised when a model turn violates bounded tool-calling protocol constraints."""
+
+
+def _fit_string(text: str, limit: int, measure: Callable[[str], int]) -> str:
+    """Find the longest complete Unicode prefix that fits after JSON escaping."""
+    if measure(text) <= limit:
+        return text
+    lo, hi = 0, min(limit, len(text))
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if measure(text[:mid]) <= limit:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo]
+
+
+def _escaped_length(text: str) -> int:
+    return len(json.dumps(text, ensure_ascii=False)) - 2
 
 
 class ToolDispatcher:
@@ -536,6 +556,59 @@ class ToolDispatcher:
         except SandboxAccessError:
             return None
 
+    def _encode(self, payload: dict[str, Any], reasons: list[str]) -> str:
+        def clean(value: Any) -> Any:
+            if isinstance(value, dict):
+                return {k: clean(v) if k != "status_code" else v for k, v in value.items()}
+            if isinstance(value, list):
+                return [clean(item) for item in value]
+            return self._redact(value) if isinstance(value, str) else value
+
+        payload = clean(payload)
+        limit = min(MAX_TOOL_OUTPUT_CHARS, self.sandbox.max_output_chars)
+        # Reserve no arbitrary envelope allowance. Measure the complete JSON after every change.
+        remaining = limit
+        for item in [payload, *payload.get("definitions", [])]:
+            if "content" in item:
+                text = item["content"]
+                item["content"] = _fit_string(text, remaining, _escaped_length)
+                if item["content"] != text:
+                    item["truncated"] = True
+                    reasons.append("CHAR_LIMIT")
+                remaining -= _escaped_length(item["content"])
+
+        def encode() -> str:
+            if reasons:
+                payload["truncated"] = True
+                if payload["ok"]:
+                    payload["status_code"] = "TRUNCATED"
+            return json.dumps(payload, ensure_ascii=False)
+
+        encoded = encode()
+        if len(encoded) <= limit:
+            return encoded
+        reasons.append("ENVELOPE_LIMIT")
+        for item in [*reversed(payload.get("definitions", [])), payload]:
+            if "content" in item:
+                item["truncated"] = True
+
+                def measure(value: str, field: dict[str, Any] = item) -> int:
+                    field["content"] = value
+                    return len(encode())
+
+                item["content"] = _fit_string(item["content"], limit, measure)
+                encoded = encode()
+                if len(encoded) <= limit:
+                    return encoded
+        for key in ("hits", "files", "definitions"):
+            while payload.get(key):
+                payload[key].pop()
+                encoded = encode()
+                if len(encoded) <= limit:
+                    return encoded
+        payload = {"ok": payload["ok"], "status_code": payload["status_code"]}
+        return encode()
+
     def execute_readonly(
         self,
         *,
@@ -543,8 +616,9 @@ class ToolDispatcher:
         tool_call_id: str,
         tool_name: str,
         arguments: Mapping[str, Any],
+        trust_domain: Domain | None = None,
     ) -> ToolDispatchOutcome:
-        started = time.monotonic()
+        started = time.monotonic_ns()
         if tool_name not in _READONLY_TOOL_NAMES:
             raise TurnProtocolError(f"Tool '{tool_name}' is not a read-only investigation tool")
 
@@ -563,7 +637,6 @@ class ToolDispatcher:
                 ),
                 "truncated": False,
             }
-            elapsed = max(0, int((time.monotonic() - started) * 1000))
             return ToolDispatchOutcome(
                 tool_call_id=tool_call_id,
                 tool_name=tool_name,
@@ -578,7 +651,7 @@ class ToolDispatcher:
                     item_count=0,
                     truncated=False,
                     duplicate_suppressed=True,
-                    elapsed_ms=elapsed,
+                    elapsed_ms=0,
                 ),
             )
 
@@ -591,11 +664,13 @@ class ToolDispatcher:
         truncated = False
         ok = False
         status_code = "ERROR"
+        reasons: list[str] = []
+        probe = None
 
         try:
             if tool_name == "read_file_lines":
-                payload, safe_path, line_range, item_count, truncated = self._exec_read_lines(
-                    arguments, deadline=deadline
+                payload, safe_path, line_range, item_count, truncated, probe = (
+                    self._exec_read_lines(arguments, deadline=deadline, domain=trust_domain)
                 )
             elif tool_name == "read_symbol_definition":
                 payload, safe_path, safe_sym, item_count, truncated = self._exec_read_symbol(
@@ -624,30 +699,34 @@ class ToolDispatcher:
                 "truncated": False,
             }
 
-        # Mandatory fail-closed redaction on every outbound tool observation!
-        raw_obs = json.dumps(payload, ensure_ascii=False)
-        redacted_obs = self._redact(raw_obs)
-        if len(redacted_obs) > MAX_TOOL_OUTPUT_CHARS:
-            truncated = True
-            # Re-wrap safely if JSON envelope itself exceeded cap
-            bounded = self.sandbox.truncate_output(redacted_obs)
-            redacted_obs = json.dumps(
-                {
-                    "ok": ok,
-                    "status_code": "TRUNCATED" if ok else status_code,
-                    "truncated": True,
-                    "excerpt": bounded.text[: MAX_TOOL_OUTPUT_CHARS - 200],
-                },
-                ensure_ascii=False,
-            )
-
-        elapsed = max(0, int((time.monotonic() - started) * 1000))
+        reasons.extend(payload.pop("_reasons", []))
+        if truncated and not reasons:
+            reasons.append("LINE_LIMIT" if tool_name == "read_file_lines" else "ITEM_LIMIT")
+        redacted_obs = self._encode(payload, reasons)
+        truncated = bool(reasons)
+        if ok and truncated:
+            status_code = "TRUNCATED"
+        if ok and not truncated and tool_name == "read_file_lines" and safe_path and line_range:
+            if probe:
+                if (
+                    probe.observation is not None
+                    and probe.observation == redacted_obs.encode()
+                    and self.sandbox.counter
+                ):
+                    self.sandbox.counter("observation_hits", 1)
+                probe.commit(redacted_obs)
+            memory = self.sandbox.memory
+            if memory and memory.options.notes:
+                memory.remember(
+                    trust_domain, self.sandbox.sorted_files.index(safe_path), line_range, item_count
+                )
+        elapsed = (time.monotonic_ns() - started) // 1_000_000
         trace = ToolTraceStep(
             step_index=step_index,
             tool_name=tool_name,  # type: ignore[arg-type]
-            target_path=safe_path,
+            target_path=self._safe_trace_path(safe_path),
             line_range=line_range,
-            symbol=safe_sym,
+            symbol=self._safe_trace_symbol(safe_sym),
             ok=ok,
             status_code=status_code,
             item_count=item_count,
@@ -660,11 +739,12 @@ class ToolDispatcher:
             tool_name=tool_name,
             observation_json=redacted_obs,
             trace_step=trace,
+            reasons=tuple(dict.fromkeys(reasons)),
         )
 
     def _exec_read_lines(
-        self, arguments: Mapping[str, Any], *, deadline: float
-    ) -> tuple[dict[str, Any], str, tuple[int, int], int, bool]:
+        self, arguments: Mapping[str, Any], *, deadline: float, domain: Domain | None
+    ) -> tuple[dict[str, Any], str, tuple[int, int], int, bool, ReadProbe | None]:
         raw_path = arguments.get("file_path")
         if not isinstance(raw_path, str):
             raise SandboxAccessError("INVALID_ARGUMENT", "file_path must be a string")
@@ -673,7 +753,19 @@ class ToolDispatcher:
         if end_line < start_line:
             raise SandboxAccessError("INVALID_ARGUMENT", "end_line must be >= start_line")
 
-        norm_path, text, _ = self.sandbox.read_text(raw_path, deadline=deadline)
+        probe = self.sandbox.probe(domain, (start_line, end_line))
+        if self.sandbox.max_scan_files < 1:
+            raise SandboxAccessError("SCAN_BUDGET_EXCEEDED", "No remaining file quota")
+        norm_path, text, _ = self.sandbox.read_text(
+            raw_path,
+            deadline=deadline,
+            probe=probe,
+            max_remaining_scan_bytes=self.sandbox.max_scan_bytes,
+        )
+        if probe and probe.observation is not None:
+            previous = json.loads(probe.observation)
+            last = previous["end_line"]
+            return previous, norm_path, (start_line, last), last - start_line + 1, False, probe
         lines = text.splitlines()
         total_lines = len(lines)
         if total_lines == 0 or start_line > total_lines:
@@ -690,6 +782,7 @@ class ToolDispatcher:
                 (start_line, end_line),
                 0,
                 False,
+                probe,
             )
 
         truncated = False
@@ -699,8 +792,6 @@ class ToolDispatcher:
             truncated = True
 
         rendered = _format_numbered(lines, start_line, clamped_end)
-        bounded = self.sandbox.truncate_output(rendered)
-        truncated = truncated or bounded.truncated
         payload = {
             "ok": True,
             "status_code": "TRUNCATED" if truncated else "OK",
@@ -709,7 +800,7 @@ class ToolDispatcher:
             "end_line": clamped_end,
             "total_lines": total_lines,
             "truncated": truncated,
-            "content": bounded.text,
+            "content": rendered,
         }
         return (
             payload,
@@ -717,6 +808,7 @@ class ToolDispatcher:
             (start_line, clamped_end),
             (clamped_end - start_line + 1),
             truncated,
+            probe,
         )
 
     def _exec_read_symbol(
@@ -731,6 +823,7 @@ class ToolDispatcher:
         scanned_bytes = 0
         scanned_files = 0
         primary_path: str | None = None
+        resource_limited = False
 
         def _find_defs_in_text(
             norm_path: str, text: str, names: set[str]
@@ -744,11 +837,13 @@ class ToolDispatcher:
             return _find_definitions_in_module(tree, names, deadline=deadline)
 
         def _extract_from(rel_path: str, names: set[str]) -> None:
-            nonlocal scanned_bytes, scanned_files
+            nonlocal scanned_bytes, scanned_files, resource_limited
             if scanned_files >= self.sandbox.max_scan_files:
+                resource_limited = True
                 return
             remaining_bytes = self.sandbox.max_scan_bytes - scanned_bytes
             if remaining_bytes <= 0:
+                resource_limited = True
                 return
             try:
                 norm, text, nbytes = self.sandbox.read_text(
@@ -756,6 +851,7 @@ class ToolDispatcher:
                 )
             except SandboxAccessError as exc:
                 if exc.status_code == "SCAN_BUDGET_EXCEEDED":
+                    resource_limited = True
                     return
                 raise
             scanned_files += 1
@@ -823,6 +919,7 @@ class ToolDispatcher:
                 if scanned_files >= self.sandbox.max_scan_files or (
                     scanned_bytes >= self.sandbox.max_scan_bytes
                 ):
+                    resource_limited = True
                     break
                 if rel == primary_path:
                     continue
@@ -845,26 +942,21 @@ class ToolDispatcher:
                 False,
             )
 
-        trimmed_defs: list[dict[str, Any]] = []
-        used_chars = 0
-        truncated = False
-        for d in definitions[:3]:
-            content = str(d["content"])
-            budget_left = max(0, self.sandbox.max_output_chars - 500 - used_chars)
-            if len(content) > budget_left:
-                bounded = self.sandbox.truncate_output(content[:budget_left])
-                d = {**d, "content": bounded.text, "truncated": True}
-                truncated = True
-            else:
-                truncated = truncated or bool(d.get("truncated"))
-            used_chars += len(str(d["content"]))
-            trimmed_defs.append(d)
-
+        trimmed_defs = definitions[:3]
+        reasons = []
+        if any(item["truncated"] for item in trimmed_defs):
+            reasons.append("LINE_LIMIT")
+        if len(definitions) > 3:
+            reasons.append("ITEM_LIMIT")
+        if resource_limited:
+            reasons.append("RESOURCE_LIMIT")
+        truncated = bool(reasons)
         payload = {
             "ok": True,
             "status_code": "TRUNCATED" if truncated else "OK",
             "symbol": symbol,
             "definitions": trimmed_defs,
+            "_reasons": reasons,
             "truncated": truncated,
         }
         return payload, primary_path, symbol, len(trimmed_defs), truncated
@@ -886,10 +978,12 @@ class ToolDispatcher:
         scanned_files = 0
         truncated = False
 
+        reasons = []
         for rel in files:
             self.sandbox.check_deadline(deadline)
             remaining_bytes = self.sandbox.max_scan_bytes - scanned_bytes
             if scanned_files >= self.sandbox.max_scan_files or remaining_bytes <= 0:
+                reasons.append("RESOURCE_LIMIT")
                 truncated = True
                 break
             try:
@@ -898,6 +992,7 @@ class ToolDispatcher:
                 )
             except SandboxAccessError as exc:
                 if exc.status_code == "SCAN_BUDGET_EXCEEDED":
+                    reasons.append("RESOURCE_LIMIT")
                     truncated = True
                     break
                 raise
@@ -905,8 +1000,12 @@ class ToolDispatcher:
             scanned_bytes += nbytes
             for idx, line in enumerate(text.splitlines(), start=1):
                 if pattern.search(line):
-                    hits.append({"file_path": rel, "line": idx, "snippet": line.strip()[:160]})
+                    snippet = self._redact(line.strip())
+                    if len(snippet) > 160:
+                        reasons.append("CHAR_LIMIT")
+                    hits.append({"file_path": rel, "line": idx, "snippet": snippet[:160]})
                     if len(hits) >= max_hits:
+                        reasons.append("ITEM_LIMIT")
                         truncated = True
                         break
             if len(hits) >= max_hits:
@@ -917,6 +1016,7 @@ class ToolDispatcher:
             "status_code": "TRUNCATED" if truncated else "OK",
             "symbol": symbol,
             "hits": hits,
+            "_reasons": reasons,
             "truncated": truncated,
         }
         return payload, symbol, len(hits), truncated
@@ -940,10 +1040,12 @@ class ToolDispatcher:
         scanned_files = 0
         truncated = False
 
+        reasons = []
         for rel in files:
             self.sandbox.check_deadline(deadline)
             remaining_bytes = self.sandbox.max_scan_bytes - scanned_bytes
             if scanned_files >= self.sandbox.max_scan_files or remaining_bytes <= 0:
+                reasons.append("RESOURCE_LIMIT")
                 truncated = True
                 break
             try:
@@ -952,6 +1054,7 @@ class ToolDispatcher:
                 )
             except SandboxAccessError as exc:
                 if exc.status_code == "SCAN_BUDGET_EXCEEDED":
+                    reasons.append("RESOURCE_LIMIT")
                     truncated = True
                     break
                 raise
@@ -960,14 +1063,18 @@ class ToolDispatcher:
             for idx, line in enumerate(text.splitlines(), start=1):
                 haystack = line if case_sensitive else line.lower()
                 if needle in haystack:
+                    snippet = self._redact(line.strip())
+                    if len(snippet) > MAX_SEARCH_SNIPPET_CHARS:
+                        reasons.append("CHAR_LIMIT")
                     hits.append(
                         {
                             "file_path": rel,
                             "line": idx,
-                            "snippet": f"L{idx:04d}: {line.strip()[:MAX_SEARCH_SNIPPET_CHARS]}",
+                            "snippet": f"L{idx:04d}: {snippet[:MAX_SEARCH_SNIPPET_CHARS]}",
                         }
                     )
                     if len(hits) >= max_hits:
+                        reasons.append("ITEM_LIMIT")
                         truncated = True
                         break
             if len(hits) >= max_hits:
@@ -979,6 +1086,7 @@ class ToolDispatcher:
             "query": query,
             "scanned_files": scanned_files,
             "hits": hits,
+            "_reasons": reasons,
             "truncated": truncated,
         }
         return payload, len(hits), truncated

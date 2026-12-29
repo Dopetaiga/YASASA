@@ -67,6 +67,7 @@ from .report import (
 from .rsi.attribution import HoldoutLeakageError
 from .rsi.engine import PatchProposerFn, run_controlled_evolution
 from .runner import CommandBuilder, YasaPythonRunner, redact_log_text, validate_output_dir
+from .runtime_diagnostics import DiagnosticsCollector, capture
 from .security import RedactionError, Redactor, extract_endpoint_secrets
 
 app = typer.Typer(
@@ -76,8 +77,8 @@ app = typer.Typer(
 )
 
 
-def _elapsed_ms_since(started_at: float) -> int:
-    return max(0, int(round((time.monotonic() - started_at) * 1000)))
+def _elapsed_ms_since(started_at: int) -> int:
+    return (time.monotonic_ns() - started_at) // 1_000_000
 
 
 def _append_oversized_notice(summary_lines: list[str], json_path: Path) -> None:
@@ -237,6 +238,7 @@ def execute_audit(
     base_dir: Path | None = None,
     skip_prefilter: bool = False,
     offline: bool = False,
+    runtime_diagnostics: bool = False,
     emit_advisories: bool = False,
     shard_by_subdir: bool = False,
     cli_overrides: dict[str, object] | None = None,
@@ -246,7 +248,8 @@ def execute_audit(
     yasa_version_override: str | None = None,
 ) -> tuple[int, list[str], AuditReport | None]:
     """Run full audit pipeline and render JSON/Markdown/HTML reports."""
-    started_at = time.monotonic()
+    started_at = time.monotonic_ns()
+    collector = DiagnosticsCollector("audit") if runtime_diagnostics else None
     try:
         settings = load_config(config_path, cli=cli_overrides)
     except (ValueError, ValidationError, OSError) as exc:
@@ -274,19 +277,20 @@ def execute_audit(
             )
 
         pipeline = AuditPipeline(settings, gateway=gateway)
-        report = pipeline.run(
-            target_path,
-            rule_paths=list(rule_paths) if rule_paths else None,
-            base_dir=resolved_base,
-            include_subdirs=include_subdirs,
-            output_dir=output_dir,
-            skip_prefilter=skip_prefilter,
-            offline=offline,
-            shard_by_subdir=shard_by_subdir,
-            command_builder=command_builder,
-            skip_binary_check=skip_binary_check,
-            yasa_version_override=yasa_version_override,
-        )
+        with capture(collector):
+            report = pipeline.run(
+                target_path,
+                rule_paths=list(rule_paths) if rule_paths else None,
+                base_dir=resolved_base,
+                include_subdirs=include_subdirs,
+                output_dir=output_dir,
+                skip_prefilter=skip_prefilter,
+                offline=offline,
+                shard_by_subdir=shard_by_subdir,
+                command_builder=command_builder,
+                skip_binary_check=skip_binary_check,
+                yasa_version_override=yasa_version_override,
+            )
     except RedactionError:
         return (
             1,
@@ -325,6 +329,15 @@ def execute_audit(
             target_dir=target_path,
             extra_secrets=secrets,
             emit_advisories=emit_advisories,
+            diagnostics_builder=(
+                lambda: collector.build(
+                    report.run_id,
+                    _elapsed_ms_since(started_at),
+                    sum(report.telemetry.stage_timings_ms.values()),
+                )
+            )
+            if collector
+            else None,
             elapsed_ms_fn=lambda: _elapsed_ms_since(started_at),
         )
     except ReportWriteError as exc:
@@ -412,6 +425,10 @@ def doctor(
 @app.command()
 def audit(
     target_path: Annotated[Path, typer.Argument(help="待审计的本地 Python / JS / TS 仓库目录")],
+    runtime_diagnostics: Annotated[
+        bool,
+        typer.Option("--runtime-diagnostics", help="输出脱敏运行诊断附件 runtime_diagnostics.json"),
+    ] = False,
     output: Annotated[
         Path,
         typer.Option(
@@ -538,6 +555,7 @@ def audit(
 
     code, lines, _ = execute_audit(
         target_path,
+        runtime_diagnostics=runtime_diagnostics,
         output_dir=output,
         config_path=config,
         rule_paths=rule,
@@ -587,6 +605,7 @@ def execute_eval(
     round_n_rule_paths: Sequence[Path] | None = None,
     base_dir: Path | None = None,
     offline: bool = False,
+    runtime_diagnostics: bool = False,
     skip_prefilter: bool = False,
     cli_overrides: dict[str, object] | None = None,
     transport: httpx.BaseTransport | None = None,
@@ -596,7 +615,8 @@ def execute_eval(
     git_bin: str | None = None,
 ) -> tuple[int, list[str], EvalReport | None]:
     """Run CVE-pair benchmark evaluation and export eval_report.{json,md,html}."""
-    started_at = time.monotonic()
+    started_at = time.monotonic_ns()
+    collector = DiagnosticsCollector("eval") if runtime_diagnostics else None
     try:
         exp_settings = load_experiment_config(config_path, cli=cli_overrides)
     except (ValueError, ValidationError, OSError) as exc:
@@ -614,20 +634,21 @@ def execute_eval(
         return 2, [scrub_terminal_text(f"CONFIG_ERROR: {exc}", exp_settings.audit)], None
 
     try:
-        report = run_benchmark_evaluation(
-            benchmark,
-            exp_settings,
-            baselines=baselines,
-            round_n_rule_paths=list(round_n_rule_paths) if round_n_rule_paths else None,
-            base_dir=resolved_base,
-            offline=offline,
-            skip_prefilter=skip_prefilter,
-            transport=transport,
-            command_builder=command_builder,
-            skip_binary_check=skip_binary_check,
-            yasa_version_override=yasa_version_override,
-            git_bin=git_bin,
-        )
+        with capture(collector):
+            report = run_benchmark_evaluation(
+                benchmark,
+                exp_settings,
+                baselines=baselines,
+                round_n_rule_paths=list(round_n_rule_paths) if round_n_rule_paths else None,
+                base_dir=resolved_base,
+                offline=offline,
+                skip_prefilter=skip_prefilter,
+                transport=transport,
+                command_builder=command_builder,
+                skip_binary_check=skip_binary_check,
+                yasa_version_override=yasa_version_override,
+                git_bin=git_bin,
+            )
     except (DatasetConfigError, HoldoutLeakageError, ValueError) as exc:
         return 2, [scrub_terminal_text(f"CONFIG_ERROR: {exc}", exp_settings.audit)], None
     except Exception as exc:  # noqa: BLE001
@@ -652,6 +673,11 @@ def execute_eval(
             report,
             output_dir,
             extra_secrets=secrets,
+            diagnostics_builder=(
+                lambda: collector.build(report.run_id, _elapsed_ms_since(started_at), None)
+            )
+            if collector
+            else None,
             elapsed_ms_fn=lambda: _elapsed_ms_since(started_at),
         )
     except ReportWriteError as exc:
@@ -690,7 +716,7 @@ def execute_evolve(
     patch_proposer: PatchProposerFn | None = None,
 ) -> tuple[int, list[str], EvolutionRunReport | None]:
     """Run controlled RSI evolution loop and export evolution_report + leads + round ledgers."""
-    started_at = time.monotonic()
+    started_at = time.monotonic_ns()
     try:
         exp_settings = load_experiment_config(config_path, cli=cli_overrides)
     except (ValueError, ValidationError, OSError) as exc:
@@ -764,6 +790,10 @@ def execute_evolve(
 @app.command(name="eval")
 def eval_cmd(
     dataset: Annotated[Path, typer.Option("--dataset", "-d", help="CVE-Pair 基准清单路径")],
+    runtime_diagnostics: Annotated[
+        bool,
+        typer.Option("--runtime-diagnostics", help="输出脱敏运行诊断附件 runtime_diagnostics.json"),
+    ] = False,
     output: Annotated[
         Path, typer.Option("--output", "-o", help="实验报告根目录（按 run_id 建子目录）")
     ] = Path("eval_runs"),
@@ -834,6 +864,7 @@ def eval_cmd(
 
     code, lines, _ = execute_eval(
         dataset,
+        runtime_diagnostics=runtime_diagnostics,
         output_dir=output,
         config_path=config,
         baselines=selected,

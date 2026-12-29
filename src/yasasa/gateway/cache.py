@@ -11,6 +11,7 @@ from typing import Any
 from pydantic import BaseModel, ValidationError
 
 from ..models import NormalizedFinding, combined_sha256, json_sha256
+from ..runtime_diagnostics import emit
 from .budget import Usage
 
 
@@ -91,6 +92,39 @@ class GatewayCache:
         self.path = cache_path.expanduser()
         self._lock = Lock()
         self.cache_hits = self.cache_misses = 0
+        self.read_invalid = self.write_invalid = self.excluded = 0
+
+    @staticmethod
+    def _event(stage: str, event: str, error: ValidationError | None = None) -> None:
+        category = None
+        if error is not None:
+            kinds = {
+                e["type"]
+                for e in error.errors(include_input=False, include_context=False, include_url=False)
+            }
+            category = (
+                "invalid_json"
+                if "json_invalid" in kinds
+                else "tuple_type"
+                if "tuple_type" in kinds
+                else "schema"
+            )
+        emit(
+            "cache_events",
+            stage=stage if stage in ("CRITIC", "PRE_FILTER") else "OTHER",
+            event=event,
+            error_class=category,
+        )
+
+    def exclude(self, stage: str = "CRITIC") -> None:
+        with self._lock:
+            self.excluded += 1
+            self._event(stage, "EXCLUDED")
+
+    def invalid_write(self, stage: str, error: ValidationError) -> None:
+        with self._lock:
+            self.write_invalid += 1
+            self._event(stage, "WRITE_INVALID", error)
 
     def _connect(self) -> sqlite3.Connection:
         # Lazy creation keeps connectivity checks independent of disk access.
@@ -105,7 +139,9 @@ class GatewayCache:
         )
         return db
 
-    def get[T: BaseModel](self, key: str, schema: type[T], model: str) -> GatewayResponse[T] | None:
+    def get[T: BaseModel](
+        self, key: str, schema: type[T], model: str, *, stage: str = "OTHER"
+    ) -> GatewayResponse[T] | None:
         with self._lock, closing(self._connect()) as db:
             row = db.execute(
                 """SELECT data, prompt_tokens, completion_tokens, total_tokens, estimated
@@ -115,20 +151,23 @@ class GatewayCache:
             if row is not None:
                 try:
                     data = schema.model_validate_json(row[0], strict=True)
-                except ValidationError:
-                    pass  # A stale or damaged entry cannot satisfy this schema.
+                except ValidationError as error:
+                    self.read_invalid += 1
+                    self._event(stage, "READ_INVALID", error)
                 else:
                     self.cache_hits += 1
+                    self._event(stage, "HIT")
                     return GatewayResponse(
                         data, model, True, *row[1:4], bool(row[4]), cache_key=key
                     )
+            else:
+                self._event(stage, "MISS")
             self.cache_misses += 1
             return None
 
-    def store_validated(self, key: str, public_json: str, usage: Usage) -> None:
-        self._store_validated(key, public_json, usage)
-
-    def _store_validated(self, key: str, public_json: str, usage: Usage) -> None:
+    def store_validated(
+        self, key: str, public_json: str, usage: Usage, *, stage: str = "OTHER"
+    ) -> None:
         with self._lock, closing(self._connect()) as db, db:
             db.execute(
                 "INSERT OR REPLACE INTO gateway_cache VALUES (?, ?, ?, ?, ?, ?)",
@@ -141,6 +180,8 @@ class GatewayCache:
                     usage.estimated,
                 ),
             )
+
+            self._event(stage, "STORED")
 
     def telemetry_fields(self) -> dict[str, int]:
         with self._lock:

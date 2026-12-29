@@ -493,3 +493,58 @@ def test_bounded_loop_final_step_hint_appends_merges_and_skips_repair_or_single_
         )
     assert out4.terminated_reason == "SUBMITTED"
     assert [m["role"] for m in seen_repair[1]] == ["user", "assistant", "tool"]
+
+
+def test_attempts_timing_and_turn_replacement(tmp_path, monkeypatch):
+    import time
+
+    from yasasa.gateway import BudgetExceededError
+
+    now = 0
+    monkeypatch.setattr(time, "monotonic_ns", lambda: now)
+
+    def response(req):
+        msgs = json.loads(req.content)["messages"]
+        if len(msgs) > 1:
+            tools = [m["content"] for m in msgs if m["role"] == "tool"]
+            assert len(tools) == 10 and sum(map(len, tools)) <= 16000
+            assert json.loads(tools[4])["ok"]
+            return httpx.Response(200, json={"choices": [{"message": {"content": "unknown"}}]})
+        calls = [
+            dict(
+                id=str(i),
+                function=dict(name="inspect_item", arguments=json.dumps(dict(key=max(0, i - 1)))),
+            )
+            for i in range(10)
+        ]
+        return httpx.Response(200, json={"choices": [{"message": {"tool_calls": calls}}]})
+
+    def read(step, cid, name, args):
+        nonlocal now
+        now += 18_000_000
+        return AgentToolObservation(
+            json.dumps({"ok": True, "content": "a" * 3950}),
+            AgentTraceStep(step, name, True, "TRUNCATED", truncated=True, reasons=("CHAR_LIMIT",)),
+        )
+
+    with _make_gateway(tmp_path, response) as gw:
+        loop = BoundedAgentLoop(gw, _loop_cfg(2))
+        result = loop.run(
+            initial_messages=[dict(role="user", content="test")], readonly_handler=read
+        )
+        assert result.attempted_turns == 2 and result.terminated_reason == "MAX_STEPS_EXCEEDED"
+        assert result.trust_domain == loop.active_trust_domain is not None
+        assert result.trace[1].duplicate_suppressed and result.trace[1].elapsed_ms == 0
+        assert result.trace[-1].status_code == "BATCH_LIMIT_SKIPPED"
+        step = result.trace[4]
+        assert step.elapsed_ms == 18 and step.ok and step.reasons == ("CHAR_LIMIT", "TURN_LIMIT")
+        assert step.status_code == "TURN_OUTPUT_BUDGET_EXCEEDED" and step.delivered_chars < 200
+
+        def abort(*args):
+            nonlocal now
+            now += 18_000_000
+            raise BudgetExceededError("budget")
+
+        out = loop.run(initial_messages=[dict(role="user", content="test")], readonly_handler=abort)
+        assert out.readonly_ms == 18 and out.attempted_turns == 1 and out.trace == []
+        assert out.terminated_reason == "BUDGET_EXCEEDED"

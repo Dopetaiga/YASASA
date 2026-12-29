@@ -35,6 +35,8 @@ class AgentTraceStep:
     truncated: bool = False
     duplicate_suppressed: bool = False
     elapsed_ms: int = 0
+    reasons: tuple[str, ...] = ()
+    delivered_chars: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,6 +104,21 @@ class AgentLoopOutcome[T: BaseModel]:
     model_used: str | None = None
     mixed_model: bool = False
     usage: Usage = field(default_factory=lambda: Usage(0, 0, 0, False))
-    llm_ms: int = 0
-    verifier_ms: int = 0
+    attempted_turns: int = 0
+    llm_ns: int = 0
+    readonly_ns: int = 0
+    verifier_ns: int = 0
     error_reason: str | None = None
+    failure_class: str | None = None
+
+    @property
+    def llm_ms(self) -> int:
+        return self.llm_ns // 1_000_000
+
+    @property
+    def verifier_ms(self) -> int:
+        return self.verifier_ns // 1_000_000
+
+    @property
+    def readonly_ms(self) -> int:
+        return self.readonly_ns // 1_000_000
