@@ -545,3 +545,50 @@ def test_critic_max_steps_default_8_and_precedence(
     monkeypatch.setenv("YASASA_CRITIC_MAX_STEPS", "7")
     assert load_config(cfg).critic_max_steps == 7
     assert load_config(cfg, cli={"critic_max_steps": 10}).critic_max_steps == 10
+
+
+def test_rule_overlay_include_entrypoints_strict_bool_precedence_and_doctor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert Settings().rule_overlay_include_entrypoints is False
+    mixed_cfg = tmp_path / "mixed_ep.yaml"
+    mixed_cfg.write_text(
+        "rule_overlay_mode: auto\nrule_overlay_include_entrypoints: true\neval_max_llm_calls: 40\n",
+        encoding="utf-8",
+    )
+    assert load_doctor_config(mixed_cfg, environ={}).rule_overlay_include_entrypoints is True
+
+    cfg = tmp_path / "audit_ep.yaml"
+    cfg.write_text(
+        "rule_overlay_mode: auto\nrule_overlay_include_entrypoints: true\n",
+        encoding="utf-8",
+    )
+    assert (
+        load_config(
+            cfg, cli={"rule_overlay_include_entrypoints": None}
+        ).rule_overlay_include_entrypoints
+        is True
+    )
+    assert (
+        load_config(
+            cfg, cli={"rule_overlay_include_entrypoints": False}
+        ).rule_overlay_include_entrypoints
+        is False
+    )
+
+    monkeypatch.setenv("YASASA_RULE_OVERLAY_INCLUDE_ENTRYPOINTS", "1")
+    assert load_config().rule_overlay_include_entrypoints is True
+    monkeypatch.setenv("YASASA_RULE_OVERLAY_INCLUDE_ENTRYPOINTS", "0")
+    assert load_config(cfg).rule_overlay_include_entrypoints is False
+    monkeypatch.setenv("YASASA_RULE_OVERLAY_INCLUDE_ENTRYPOINTS", "yes")
+    with pytest.raises(ValueError, match="RULE_OVERLAY_INCLUDE_ENTRYPOINTS"):
+        load_config()
+
+    monkeypatch.delenv("YASASA_RULE_OVERLAY_INCLUDE_ENTRYPOINTS", raising=False)
+    for bad_val in (1, "true", "yes"):
+        with pytest.raises((ValidationError, ValueError)):
+            Settings(rule_overlay_include_entrypoints=bad_val)  # type: ignore[arg-type]
+    bad_yaml = tmp_path / "bad_ep.yaml"
+    bad_yaml.write_text("rule_overlay_include_entrypoints: 2\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="rule_overlay_include_entrypoints"):
+        load_doctor_config(bad_yaml, environ={})

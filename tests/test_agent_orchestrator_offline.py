@@ -186,7 +186,15 @@ def test_early_stop_after_three_consecutive_disproved_and_no_early_stop(tmp_path
             )
         assert out1.caseboard_report.early_stopped is True
         assert sum(1 for h in out1.caseboard_report.hypotheses if h.status == "DISPROVED") == 3
-        assert sum(1 for h in out1.caseboard_report.hypotheses if h.status == "OPEN") == 2
+        assert (
+            sum(1 for h in out1.caseboard_report.hypotheses if h.status == "DROPPED_EARLY_STOP")
+            == 2
+        )
+        assert all(
+            h.drop_reason
+            for h in out1.caseboard_report.hypotheses
+            if h.status == "DROPPED_EARLY_STOP"
+        )
 
         # Case 2: early_stop_disproved=False investigates all 5
         store2 = CaseboardStore(run_id="r2", accessible_files=staging.model_accessible_files)
@@ -373,7 +381,6 @@ def test_extra_cache_parts_isolates_agent_digest_and_preserves_default(tmp_path:
         verifier = EvidenceVerifier()
         k1, _ = build_hypothesis_cache_key(
             gw,
-            verifier,
             repo_fingerprint="fp",
             rule_bundle_hash="rh",
             hypothesis=hyp,
@@ -385,10 +392,10 @@ def test_extra_cache_parts_isolates_agent_digest_and_preserves_default(tmp_path:
             enable_fast_locator=False,
             locator_max_steps=4,
             offline=True,
+            max_output_tokens=2048,
         )
         k2, _ = build_hypothesis_cache_key(
             gw,
-            verifier,
             repo_fingerprint="fp",
             rule_bundle_hash="rh",
             hypothesis=hyp,
@@ -400,11 +407,64 @@ def test_extra_cache_parts_isolates_agent_digest_and_preserves_default(tmp_path:
             enable_fast_locator=False,
             locator_max_steps=4,
             offline=True,
+            max_output_tokens=2048,
+        )
+        k_tok8192, _ = build_hypothesis_cache_key(
+            gw,
+            repo_fingerprint="fp",
+            rule_bundle_hash="rh",
+            hypothesis=hyp,
+            digest_text="<caseboard_digest>A</caseboard_digest>",
+            initial_messages=[{"role": "user", "content": "same"}],
+            tools_all=[],
+            max_steps=10,
+            max_readonly_calls_per_turn=8,
+            enable_fast_locator=False,
+            locator_max_steps=4,
+            offline=True,
+            max_output_tokens=8192,
+        )
+        k_ep_false, _ = build_hypothesis_cache_key(
+            gw,
+            repo_fingerprint="fp",
+            rule_bundle_hash="rh",
+            hypothesis=hyp,
+            digest_text="<caseboard_digest>A</caseboard_digest>",
+            initial_messages=[{"role": "user", "content": "same"}],
+            tools_all=[],
+            max_steps=10,
+            max_readonly_calls_per_turn=8,
+            enable_fast_locator=False,
+            locator_max_steps=4,
+            offline=True,
+            max_output_tokens=2048,
+            include_entrypoints=False,
+        )
+        k_ep_true, _ = build_hypothesis_cache_key(
+            gw,
+            repo_fingerprint="fp",
+            rule_bundle_hash="rh",
+            hypothesis=hyp,
+            digest_text="<caseboard_digest>A</caseboard_digest>",
+            initial_messages=[{"role": "user", "content": "same"}],
+            tools_all=[],
+            max_steps=10,
+            max_readonly_calls_per_turn=8,
+            enable_fast_locator=False,
+            locator_max_steps=4,
+            offline=True,
+            max_output_tokens=2048,
+            include_entrypoints=True,
         )
         assert k1 != k2
+        assert k1 != k_tok8192
+        assert k1 == k_ep_false
+        assert k1 != k_ep_true
 
-        # Default mode extra_cache_parts=None is unchanged
-        critic = BoundedCriticAgent(gw, verifier, offline=True)
+        # Default mode extra_cache_parts=None is unchanged and matches explicit helper
+        from yasasa.pipeline.agent_critic import build_critic_cache_key
+
+        critic = BoundedCriticAgent(gw, verifier, offline=True, max_output_tokens=2048)
         ctx = CacheContext(
             repo_fingerprint="fp",
             rule_bundle_hash="rh",
@@ -423,7 +483,19 @@ def test_extra_cache_parts_isolates_agent_digest_and_preserves_default(tmp_path:
             locator_active=False,
             extra_cache_parts=None,
         )
-        assert def_a == def_b
+        def_c, _ = build_critic_cache_key(
+            gw,
+            ctx,
+            [{"role": "user", "content": "same"}],
+            [],
+            max_steps=critic.max_steps,
+            max_readonly_calls_per_turn=critic.max_readonly_calls_per_turn,
+            enable_fast_locator=critic.enable_fast_locator,
+            locator_max_steps=critic.locator_max_steps,
+            locator_active=False,
+            max_output_tokens=2048,
+        )
+        assert def_a == def_b == def_c
 
 
 def test_zero_token_verify_downgrades_hollow_redacted_quote(tmp_path: Path) -> None:
@@ -821,6 +893,9 @@ def test_agent_map_disproved_streak_does_not_early_stop_with_open_instrumented(
             )
         assert out_b.caseboard_report.early_stopped is True
         assert sum(1 for h in out_b.caseboard_report.hypotheses if h.status == "DISPROVED") == 3
-        assert sum(1 for h in out_b.caseboard_report.hypotheses if h.status == "OPEN") == 1
+        assert (
+            sum(1 for h in out_b.caseboard_report.hypotheses if h.status == "DROPPED_EARLY_STOP")
+            == 1
+        )
     finally:
         staging.cleanup()

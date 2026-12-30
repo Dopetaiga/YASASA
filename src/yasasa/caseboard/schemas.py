@@ -43,6 +43,7 @@ HypothesisStatus = Literal[
     "DROPPED_SINGLE_CAP",
     "DROPPED_GLOBAL_BUDGET",
     "DROPPED_DEDUP",
+    "DROPPED_EARLY_STOP",
 ]
 HelperVerdict = Literal["safe_sanitizer", "unsafe_bypassable", "neutral", "unknown"]
 UnselectedReason = Literal["MERGED", "LOW_RISK", "DUPLICATE", "BELOW_PREFILTER_CUTOFF"]

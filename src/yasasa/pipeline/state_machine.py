@@ -435,6 +435,7 @@ class AuditPipeline:
                             max_steps=self.settings.recon_max_steps,
                             max_readonly_calls_per_turn=self.settings.max_readonly_calls_per_turn,
                             max_output_tokens=self.settings.max_output_tokens,
+                            include_entrypoints=self.settings.rule_overlay_include_entrypoints,
                         )
                         map_budget = ScopedBudgetView(
                             gateway.budget,
@@ -467,7 +468,11 @@ class AuditPipeline:
                             (overlay_temp_dir / RULE_OVERLAY_FILENAME).write_text(
                                 serialized_overlay, encoding="utf-8"
                             )
-                            merge_result = merge_rule_overlay(rule_bundle, map_outcome.overlay)
+                            merge_result = merge_rule_overlay(
+                                rule_bundle,
+                                map_outcome.overlay,
+                                include_entrypoints=self.settings.rule_overlay_include_entrypoints,
+                            )
                             effective_rule_bundle = merge_result.bundle
                             active_overlay_hash = merge_result.overlay_hash
                             self.last_overlay_json = serialized_overlay
@@ -518,6 +523,7 @@ class AuditPipeline:
                         max_steps=self.settings.recon_max_steps,
                         max_readonly_calls_per_turn=self.settings.max_readonly_calls_per_turn,
                         max_output_tokens=self.settings.max_output_tokens,
+                        include_entrypoints=self.settings.rule_overlay_include_entrypoints,
                     )
                     recon_outcome = recon_agent.run(
                         staging=staging,
@@ -537,7 +543,11 @@ class AuditPipeline:
                         (overlay_temp_dir / RULE_OVERLAY_FILENAME).write_text(
                             serialized_overlay, encoding="utf-8"
                         )
-                        merge_result = merge_rule_overlay(rule_bundle, recon_outcome.overlay)
+                        merge_result = merge_rule_overlay(
+                            rule_bundle,
+                            recon_outcome.overlay,
+                            include_entrypoints=self.settings.rule_overlay_include_entrypoints,
+                        )
                         effective_rule_bundle = merge_result.bundle
                         active_overlay_hash = merge_result.overlay_hash
                         self.last_overlay_json = serialized_overlay

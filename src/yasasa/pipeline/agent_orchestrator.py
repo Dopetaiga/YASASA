@@ -96,7 +96,7 @@ def map_active_results_to_audit_entries(
             checklist=res.checklist,
             verification_status=res.verification_status,
             hallucination_rejected=res.hallucination_rejected,
-            cache_hit=False,
+            cache_hit=res.cache_hit,
             investigation_trace=res.frozen_trace,
         )
         findings.append(finding)
@@ -253,6 +253,7 @@ def run_agent_investigation_stages(
             locator_max_steps=settings.locator_max_steps,
             offline=offline,
             max_output_tokens=settings.max_output_tokens,
+            include_entrypoints=settings.rule_overlay_include_entrypoints,
         )
         if gateway is not None and not offline
         else None
@@ -294,6 +295,7 @@ def run_agent_investigation_stages(
                 rule_bundle_hash=rule_bundle_hash,
                 hyp_budget=hyp_budget,
                 investigate_budget=investigate_budget,
+                remaining_investigations=max(0, quota.max_investigations - investigated_count),
             )
             investigated_count += 1
             store.update_hypothesis(
@@ -333,10 +335,12 @@ def run_agent_investigation_stages(
                     if store.open_count() > 0 and not (
                         has_open_instrumented and not streak_has_instrumented
                     ):
-                        store.mark_early_stopped(
+                        stop_reason = (
                             f"Stopped after {len(disproved_streak_origins)} consecutive "
                             "DISPROVED hypotheses with no new pivots"
                         )
+                        store.mark_early_stopped(stop_reason)
+                        store.mark_remaining_early_stop_dropped(stop_reason)
                         break
             else:
                 disproved_streak_origins.clear()

@@ -358,12 +358,22 @@ def execute_audit(
     overlay_json = pipeline.last_overlay_json
     caseboard_report = pipeline.last_caseboard_report
     if caseboard_report is not None:
+        dropped_early_stop_count = sum(
+            1 for h in caseboard_report.hypotheses if h.status == "DROPPED_EARLY_STOP"
+        )
+        pivots_count = sum(
+            1
+            for h in caseboard_report.hypotheses
+            if h.origin == "pivot" and h.status != "DROPPED_DEDUP"
+        )
         summary_lines.append(
             f"Caseboard: archetype={caseboard_report.repo_archetype} | "
             f"budget={caseboard_report.budget_profile} | "
             f"hypotheses={len(caseboard_report.hypotheses)} | "
             f"unselected={len(caseboard_report.unselected_signals)} | "
-            f"early_stopped={caseboard_report.early_stopped}"
+            f"early_stopped={caseboard_report.early_stopped} | "
+            f"dropped_early_stop={dropped_early_stop_count} | "
+            f"pivots={pivots_count}"
         )
     try:
         rendered = write_reports(
@@ -588,6 +598,13 @@ def audit(
             help="Stage 0 仓库侦察运行期规则覆盖：off（默认）/ auto",
         ),
     ] = None,
+    overlay_entrypoints: Annotated[
+        bool | None,
+        typer.Option(
+            "--overlay-entrypoints/--no-overlay-entrypoints",
+            help="在 rule_overlay_v1 合并时纳入经锚点校验的自定义入口（默认关闭）",
+        ),
+    ] = None,
     recon_max_steps: Annotated[
         int | None,
         typer.Option("--recon-max-steps", help="Stage 0 侦察最大步数（1..12，默认 6）"),
@@ -646,6 +663,8 @@ def audit(
         cli_overrides["max_fallback_candidates"] = max_fallback_candidates
     if rule_overlay is not None:
         cli_overrides["rule_overlay_mode"] = rule_overlay
+    if overlay_entrypoints is not None:
+        cli_overrides["rule_overlay_include_entrypoints"] = overlay_entrypoints
     if recon_max_steps is not None:
         cli_overrides["recon_max_steps"] = recon_max_steps
 

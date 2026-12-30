@@ -481,3 +481,42 @@ def test_digest_strips_ascii_control_characters() -> None:
     for bad in ("\x00", "\x07", "\x08", "\x1b", "\x7f"):
         assert bad not in digest
     assert "Ctrl[31mTest" in digest
+
+
+def test_mark_remaining_early_stop_dropped_converts_only_open_and_renders_digest() -> None:
+    store = CaseboardStore(run_id="r_es")
+    h_done = store.add_initial_hypothesis(
+        title="Already disproved",
+        vuln_class="CWE-78",
+        origin="yasa",
+        planner_tier="high",
+        priority=90,
+        attacker_premise="p",
+        expected_failure="e",
+        seed_files=["app/a.py"],
+        seed_anchors=[AnchorRef(file_path="app/a.py", line_start=1, line_end=1)],
+    )
+    h_open = store.add_initial_hypothesis(
+        title="Pending after stop",
+        vuln_class="CWE-22",
+        origin="yasa",
+        planner_tier="medium",
+        priority=60,
+        attacker_premise="p",
+        expected_failure="e",
+        seed_files=["app/b.py"],
+        seed_anchors=[AnchorRef(file_path="app/b.py", line_start=2, line_end=2)],
+    )
+    assert h_done and h_open
+    store.update_hypothesis(h_done.id, status="DISPROVED", verdict_summary="Safe")
+    store.mark_early_stopped("Stopped with sk-secret123456789012")
+    dropped = store.mark_remaining_early_stop_dropped("Stopped with sk-secret123456789012")
+    assert dropped == 1
+    assert store.get_hypothesis(h_done.id).status == "DISPROVED"  # type: ignore[union-attr]
+    rec = store.get_hypothesis(h_open.id)
+    assert rec is not None
+    assert rec.status == "DROPPED_EARLY_STOP"
+    assert rec.drop_reason is not None and "sk-secret123456789012" not in rec.drop_reason
+    assert store.open_count() == 0
+    digest = render_caseboard_digest(store)
+    assert "DROPPED_EARLY_STOP" in digest

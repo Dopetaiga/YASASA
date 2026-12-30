@@ -235,3 +235,128 @@ def test_symbol_delivery_measures_redacted_fields(tmp_path):
     assert payload["definitions"][0]["truncated"] and len(out.observation_json) <= 4000
     assert payload["status_code"] == out.trace_step.status_code == "TRUNCATED"
     assert "CHAR_LIMIT" in out.reasons
+
+
+def test_read_symbol_definition_outline_qualified_mode_and_resource_limit(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    (repo / "git").mkdir(parents=True)
+    # Large class with 28 methods (> 120 lines) to verify outline cap at 25 + omitted_methods
+    methods_src = []
+    for i in range(28):
+        methods_src.append(
+            f"    def method_{i:02d}(self, arg_{i}: str) -> str:\n"
+            f"        val = arg_{i}\n"
+            f"        # padding line\n"
+            f"        # padding line 2\n"
+            f"        return val\n"
+        )
+    (repo / "git" / "base.py").write_text(
+        "class Repo:\n"
+        '    """Main repository abstraction.\n    Extra doc line."""\n\n' + "\n".join(methods_src),
+        encoding="utf-8",
+    )
+    (repo / "ambig.py").write_text(
+        "def clone():\n    return 'top'\n\n"
+        "class Other:\n    def clone(self):\n        return 'other'\n\n"
+        "class Repo:\n    def clone(self):\n        return 'target_repo_clone'\n",
+        encoding="utf-8",
+    )
+    (repo / "caller.py").write_text(
+        "from ambig import Repo\n\n"
+        "def clone():\n    return 'local_noise'\n\n"
+        "def use():\n    return Repo.clone\n",
+        encoding="utf-8",
+    )
+    for i in range(4):
+        (repo / f"a_dup_{i}.py").write_text("def shared_fn():\n    return 1\n", encoding="utf-8")
+
+    with create_staging_view(repo) as staging:
+        sandbox = StagingFileSandbox(staging.staging_dir, staging.model_accessible_files)
+        dispatcher = ToolDispatcher(sandbox, deduplicate=False)
+
+        # 1. Large ClassDef auto -> outline (no bogus LINE_LIMIT truncation, <= 4000 chars)
+        out_auto = dispatcher.execute_readonly(
+            step_index=1,
+            tool_call_id="o1",
+            tool_name="read_symbol_definition",
+            arguments={"symbol": "Repo", "file_path": "git/base.py"},
+        )
+        obs_auto = json.loads(out_auto.observation_json)
+        assert len(out_auto.observation_json) <= 4_000
+        d0 = obs_auto["definitions"][0]
+        assert d0["view_mode"] == "outline"
+        assert d0["truncated"] is False
+        assert d0["original_end_line"] > 120
+        assert d0["total_lines"] == d0["original_end_line"] - d0["start_line"] + 1
+        assert d0["next_start_line"] is None
+        assert d0["omitted_methods"] == 3
+        assert "Main repository abstraction." in d0["content"]
+        assert "method_00" in d0["content"]
+        assert "method_24" in d0["content"]
+        assert "method_25" not in d0["content"]
+        assert "LINE_LIMIT" not in out_auto.reasons
+
+        # 2. Explicit mode='body' -> 120-line slice + next_start_line + truncation_hint
+        out_body = dispatcher.execute_readonly(
+            step_index=2,
+            tool_call_id="o2",
+            tool_name="read_symbol_definition",
+            arguments={"symbol": "Repo", "file_path": "git/base.py", "mode": "body"},
+        )
+        obs_body = json.loads(out_body.observation_json)
+        assert len(out_body.observation_json) <= 4_000
+        db = obs_body["definitions"][0]
+        assert db["view_mode"] == "body"
+        assert db["truncated"] is True
+        assert db["original_end_line"] > 120
+        assert db["next_start_line"] is not None
+        assert "read_file_lines(" in (db["truncation_hint"] or "")
+
+        # 3. Qualified Class.method matches ONLY Repo.clone (ignores top-level & Other.clone)
+        out_q = dispatcher.execute_readonly(
+            step_index=3,
+            tool_call_id="o3",
+            tool_name="read_symbol_definition",
+            arguments={"symbol": "Repo.clone", "file_path": "ambig.py"},
+        )
+        obs_q = json.loads(out_q.observation_json)
+        assert obs_q["ok"] is True
+        assert len(obs_q["definitions"]) == 1
+        assert obs_q["definitions"][0]["symbol"] == "Repo.clone"
+        assert "target_repo_clone" in obs_q["definitions"][0]["content"]
+
+        # 4. Qualified Class.method resolves import over local leaf noise in caller.py
+        out_imp = dispatcher.execute_readonly(
+            step_index=4,
+            tool_call_id="o4",
+            tool_name="read_symbol_definition",
+            arguments={"symbol": "Repo.clone", "file_path": "caller.py"},
+        )
+        obs_imp = json.loads(out_imp.observation_json)
+        assert obs_imp["ok"] is True
+        assert obs_imp["definitions"][0]["file_path"] == "ambig.py"
+        assert "target_repo_clone" in obs_imp["definitions"][0]["content"]
+
+        # 5. Invalid mode rejected cleanly
+        out_bad = dispatcher.execute_readonly(
+            step_index=5,
+            tool_call_id="o5",
+            tool_name="read_symbol_definition",
+            arguments={"symbol": "Repo", "mode": "bogus"},
+        )
+        assert json.loads(out_bad.observation_json)["status_code"] == "INVALID_ARGUMENT"
+
+        # 6. No bogus RESOURCE_LIMIT when 3 results are already collected
+        tight_sandbox = StagingFileSandbox(
+            staging.staging_dir, staging.model_accessible_files, max_scan_files=3
+        )
+        tight_disp = ToolDispatcher(tight_sandbox, deduplicate=False)
+        out_three = tight_disp.execute_readonly(
+            step_index=6,
+            tool_call_id="o6",
+            tool_name="read_symbol_definition",
+            arguments={"symbol": "shared_fn"},
+        )
+        obs_three = json.loads(out_three.observation_json)
+        assert len(obs_three["definitions"]) == 3
+        assert "RESOURCE_LIMIT" not in out_three.reasons

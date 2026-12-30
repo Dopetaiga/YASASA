@@ -58,7 +58,7 @@ This file is the **single source of truth** for repository-wide rules, invariant
 
 ## 5. Current Key Identifiers & Authoritative Docs
 
-- **Versions**: `loop_v3` · `tools_v3` · `verifier_v2` · `model_access_v3` · `redaction_v4` · `rule_overlay_v1` · `runtime_diagnostics.json 1.0`.
+- **Versions**: `loop_v3` · `tools_v4` · `verifier_v2` · `model_access_v3` · `redaction_v4` · `rule_overlay_v1` · `agent_investigator_v2` · `hypothesis_cache_v1` · `runtime_diagnostics.json 1.0`.
 - **Frozen compatibility names**: Keep historical enum names (`yasa_agent_round_0`, `yasa_agent_round_n`, `yasa_agent_locator`) and default tool dir `~/.yasa-agent/tools/linux-x86-64/yasa/`.
 - **Authoritative docs**:
   - Architecture overview: [`docs/architecture.md`](docs/architecture.md)

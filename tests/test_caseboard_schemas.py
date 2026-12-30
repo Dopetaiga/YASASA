@@ -225,3 +225,23 @@ def test_verdict_summary_accepts_1200_rejects_over_2000_and_clamps_to_2000() -> 
     vs = cleaned.hypotheses[0].verdict_summary or ""
     assert 1_990 <= len(vs) <= 2_000
     assert "xy1" not in vs
+
+
+def test_dropped_early_stop_roundtrips_in_caseboard_v1() -> None:
+    hyp = _hyp(9).model_copy(
+        update={
+            "status": "DROPPED_EARLY_STOP",
+            "drop_reason": "Stopped after 3 consecutive DISPROVED hypotheses",
+        }
+    )
+    report = CaseboardReport(
+        run_id="0123456789abcdef",
+        early_stopped=True,
+        early_stop_reason="Stopped after 3 consecutive DISPROVED hypotheses",
+        hypotheses=[hyp],
+    )
+    raw = serialize_caseboard(report)
+    restored = CaseboardReport.model_validate_json(raw, strict=True)
+    assert restored == report
+    assert restored.schema_version == "caseboard_v1"
+    assert restored.hypotheses[0].status == "DROPPED_EARLY_STOP"
