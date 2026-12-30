@@ -515,11 +515,15 @@ class HypothesisInvestigator:
             nonlocal pivots_spawned
             t_start = time.monotonic_ns()
             if tool_name == "record_helper_note":
+                raw_file = args_dict.get("file", "")
+                raw_symbol = args_dict.get("symbol", "")
+                raw_summary = args_dict.get("summary", "")
+                raw_verdict = args_dict.get("verdict", "unknown")
                 res = store.record_helper_note(
-                    file_path=str(args_dict.get("file", "")),
-                    symbol=str(args_dict.get("symbol", "")),
-                    verdict=args_dict.get("verdict", "unknown"),
-                    summary=str(args_dict.get("summary", "")),
+                    file_path=raw_file if isinstance(raw_file, str) else "",
+                    symbol=raw_symbol if isinstance(raw_symbol, str) else "",
+                    verdict=raw_verdict,
+                    summary=raw_summary if isinstance(raw_summary, str) else "",
                     line_start=args_dict.get("line_start", 0),
                     line_end=args_dict.get("line_end", 0),
                 )
@@ -533,8 +537,12 @@ class HypothesisInvestigator:
                     trace_step=AgentTraceStep(
                         step_index=step_index,
                         tool_name="record_helper_note",
-                        target_path=str(args_dict.get("file", ""))[:260] or None,
-                        symbol=str(args_dict.get("symbol", ""))[:128] or None,
+                        target_path=(
+                            raw_file[:260] if isinstance(raw_file, str) and raw_file else None
+                        ),
+                        symbol=(
+                            raw_symbol[:128] if isinstance(raw_symbol, str) and raw_symbol else None
+                        ),
                         ok=res.accepted,
                         status_code=res.status_code,
                         item_count=1 if res.accepted else 0,
@@ -543,23 +551,27 @@ class HypothesisInvestigator:
                 )
 
             if tool_name == "propose_hypothesis":
-                seed_file = str(args_dict.get("seed_file", ""))
+                raw_seed = args_dict.get("seed_file", "")
+                seed_file = raw_seed if isinstance(raw_seed, str) else ""
                 parent_dir = seed_file.rsplit("/", 1)[0] if "/" in seed_file else ""
-                planner_tier: PlannerTier = args_dict.get("planner_tier", "medium")
+                raw_tier = args_dict.get("planner_tier", "medium")
+                tier_for_prio: PlannerTier = (
+                    raw_tier if raw_tier in {"critical", "high", "medium"} else "medium"
+                )
                 prio = compute_priority(
-                    planner_tier,
+                    tier_for_prio,
                     "pivot",
                     signal_bonus=8,
                     same_dir_has_open=(store.active_open_dir_count(parent_dir) > 0),
                 )
                 res = store.propose_hypothesis(
                     parent_id=hypothesis.id,
-                    title=str(args_dict.get("title", "")),
-                    vuln_class=str(args_dict.get("vuln_class", "")),
-                    planner_tier=planner_tier,
+                    title=args_dict.get("title", ""),
+                    vuln_class=args_dict.get("vuln_class", ""),
+                    planner_tier=raw_tier,
                     priority=prio,
-                    attacker_premise=str(args_dict.get("attacker_premise", "")),
-                    expected_failure=str(args_dict.get("expected_failure", "")),
+                    attacker_premise=args_dict.get("attacker_premise", ""),
+                    expected_failure=args_dict.get("expected_failure", ""),
                     seed_file=seed_file,
                     line_start=args_dict.get("line_start", 0),
                     line_end=args_dict.get("line_end", 0),
@@ -694,17 +706,25 @@ class HypothesisInvestigator:
                         verifier_hook=_verify_hook,
                     )
         except ScopedBudgetExceededError as exc:
+            investigate_tripped = bool(
+                investigate_budget is not None
+                and investigate_budget.scope_tripped
+                and not hyp_budget.scope_tripped
+            )
+            drop_status: Literal["DROPPED_SINGLE_CAP", "DROPPED_GLOBAL_BUDGET"] = (
+                "DROPPED_GLOBAL_BUDGET" if investigate_tripped else "DROPPED_SINGLE_CAP"
+            )
             return _finish(
                 HypothesisInvestigationResult(
                     hypothesis_id=hypothesis.id,
-                    status="DROPPED_SINGLE_CAP",
+                    status=drop_status,
                     error_reason=str(exc)[:200],
                     steps_used=0,
                     tokens_used=hyp_budget.tokens_used,
                     llm_calls_used=hyp_budget.calls_used,
                     pivots_spawned=pivots_spawned,
                     cache_key=cache_key,
-                    global_budget_tripped=False,
+                    global_budget_tripped=investigate_tripped,
                 ),
                 "BUDGET_EXCEEDED",
             )
@@ -716,14 +736,14 @@ class HypothesisInvestigator:
         calls_used = hyp_budget.calls_used or loop_out.attempted_turns
 
         if loop_out.terminated_reason == "BUDGET_EXCEEDED":
+            investigate_tripped = bool(
+                investigate_budget is not None and investigate_budget.scope_tripped
+            )
             is_global_trip = bool(
-                self.gateway.budget.budget_tripped
-                and not hyp_budget.scope_tripped
-                and not (investigate_budget is not None and investigate_budget.scope_tripped)
+                (self.gateway.budget.budget_tripped and not hyp_budget.scope_tripped)
+                or (investigate_tripped and not hyp_budget.scope_tripped)
             )
-            drop_status: Literal["DROPPED_SINGLE_CAP", "DROPPED_GLOBAL_BUDGET"] = (
-                "DROPPED_GLOBAL_BUDGET" if is_global_trip else "DROPPED_SINGLE_CAP"
-            )
+            drop_status = "DROPPED_GLOBAL_BUDGET" if is_global_trip else "DROPPED_SINGLE_CAP"
             return _finish(
                 HypothesisInvestigationResult(
                     hypothesis_id=hypothesis.id,

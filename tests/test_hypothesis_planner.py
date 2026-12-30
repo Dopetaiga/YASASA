@@ -199,3 +199,79 @@ def test_planner_failure_degrades_to_deterministic_top5(tmp_path: Path) -> None:
     assert outcome.used_fallback is True
     assert len(outcome.enqueued) == 5
     assert any(u.reason == "BELOW_PREFILTER_CUTOFF" for u in outcome.unselected)
+
+
+def test_planner_rejects_traversal_and_inaccessible_seed_files(tmp_path: Path) -> None:
+    ch_a = [
+        _finding(1, checker_id="taint_flow_python_input", file_path="app/safe.py", line=5),
+        _finding(2, checker_id="taint_flow_python_input", file_path="app/safe2.py", line=8),
+    ]
+    store = CaseboardStore(run_id="r_sec", accessible_files=["app/safe.py", "app/safe2.py"])
+
+    plan_json = {
+        "hypotheses": [
+            {
+                "title": "Traversal",
+                "vuln_class": "CWE-22",
+                "origin": "yasa",
+                "planner_tier": "critical",
+                "attacker_premise": "p",
+                "expected_failure": "e",
+                "seed_file": "../../etc/passwd",
+                "line_start": 1,
+                "line_end": 1,
+                "source_ids": [f"ch_a:{ch_a[0].finding_id}"],
+            },
+            {
+                "title": "Secret file",
+                "vuln_class": "CWE-200",
+                "origin": "yasa",
+                "planner_tier": "high",
+                "attacker_premise": "p",
+                "expected_failure": "e",
+                "seed_file": ".env",
+                "line_start": 1,
+                "line_end": 1,
+                "source_ids": [f"ch_a:{ch_a[1].finding_id}"],
+            },
+        ],
+        "unselected": [],
+    }
+
+    def _handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": json.dumps(plan_json)},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 20, "total_tokens": 40},
+            },
+        )
+
+    settings = Settings(
+        strong=[Endpoint(base_url="http://127.0.0.1:9001/v1", model="strong-m")],  # type: ignore[arg-type]
+        cache_path=tmp_path / "cache.db",
+        max_llm_calls=5,
+        max_total_tokens=10_000,
+    )
+    with TieredModelGateway(
+        settings,
+        target=tmp_path / "repo",
+        transport=httpx.MockTransport(_handler),
+        sleep=lambda _: None,
+    ) as gw:
+        outcome = HypothesisPlanner(gw).plan(
+            store=store,
+            archetype="web_api",
+            entry_surfaces=(),
+            trust_boundaries=(),
+            findings=ch_a,
+            signals=(),
+        )
+    assert outcome.enqueued == ()
+    assert store.hypotheses == []
+    assert len(outcome.unselected) == 2

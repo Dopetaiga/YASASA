@@ -8,6 +8,7 @@ from .dedup import (
     normalize_dedup_file,
     normalize_dedup_symbol,
     normalize_vuln_class,
+    validate_accessible_repo_path,
 )
 from .digest import (
     DIGEST_CLOSE_TAG,
@@ -44,6 +45,7 @@ from .schemas import (
     UnselectedReason,
     UnselectedSignal,
     UnselectedSource,
+    clamp_redacted_text,
     sanitize_caseboard_report,
     serialize_caseboard,
 )
@@ -90,6 +92,7 @@ __all__ = [
     "UnselectedReason",
     "UnselectedSignal",
     "UnselectedSource",
+    "clamp_redacted_text",
     "compute_hypothesis_id",
     "compute_line_bucket",
     "digest_sha256",
@@ -102,4 +105,5 @@ __all__ = [
     "render_caseboard_digest",
     "sanitize_caseboard_report",
     "serialize_caseboard",
+    "validate_accessible_repo_path",
 ]

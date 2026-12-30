@@ -2,9 +2,51 @@
 
 from __future__ import annotations
 
+import re
+from collections.abc import Collection
 from dataclasses import dataclass
 
 from .schemas import AnchorRef, HypothesisRecord
+
+_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+
+
+def validate_accessible_repo_path(
+    raw_path: object,
+    accessible_files: Collection[str] | None = None,
+) -> tuple[str | None, str | None, str | None]:
+    """Validate a RAW repo-relative POSIX path BEFORE any leading-slash normalization.
+
+    Returns (normalized_path, error_status_code, error_message).
+    """
+    if not isinstance(raw_path, str):
+        return None, "INVALID_PATH", "path must be a string"
+    stripped = raw_path.strip()
+    if not stripped:
+        return None, "INVALID_PATH", "path must not be empty"
+    if "\x00" in stripped:
+        return None, "INVALID_PATH", "path must not contain NUL bytes"
+    if "\\" in stripped:
+        return None, "INVALID_PATH", "path must use POSIX separators only"
+    if stripped.startswith("/"):
+        return None, "INVALID_PATH", f"Absolute path rejected: {stripped}"
+    if _WIN_DRIVE_RE.match(stripped):
+        return None, "INVALID_PATH", f"Drive-prefixed path rejected: {stripped}"
+    raw_segments = stripped.split("/")
+    if ".." in raw_segments:
+        return None, "INVALID_PATH", f"Traversal segment rejected: {stripped}"
+    while stripped.startswith("./"):
+        stripped = stripped[2:]
+    norm_segments = stripped.split("/")
+    if any(seg in {"", ".", ".."} for seg in norm_segments):
+        return None, "INVALID_PATH", f"Invalid path segment in: {stripped}"
+    if accessible_files is not None and stripped not in accessible_files:
+        return (
+            None,
+            "DENIED_POLICY",
+            f"File '{stripped}' is not in model_accessible_files",
+        )
+    return stripped, None, None
 
 
 def normalize_dedup_file(file_path: str) -> str:

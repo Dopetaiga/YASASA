@@ -156,3 +156,31 @@ def test_cli_rejects_hunt_profile_and_doctor_rejects_bad_env(
     doc_res = runner.invoke(app, ["doctor"])
     assert doc_res.exit_code == 2
     assert "YASASA_ENABLE_FALSIFIER" in doc_res.output
+
+
+def test_scoped_budget_unregisters_listeners_and_small_call_invariant() -> None:
+    tracker = BudgetTracker(max_llm_calls=50, max_total_tokens=100_000)
+    for i in range(10):
+        view = ScopedBudgetView(tracker, name=f"S{i}", max_tokens=1_000, max_calls=2)
+        with view.activate():
+            assert len(tracker._listeners) == 1
+        assert len(tracker._listeners) == 0
+
+    # Exception path also unregisters cleanly
+    bad_view = ScopedBudgetView(tracker, name="ERR", max_tokens=1_000, max_calls=1)
+    with pytest.raises(RuntimeError, match="boom"), bad_view.activate():
+        assert len(tracker._listeners) == 1
+        raise RuntimeError("boom")
+    assert len(tracker._listeners) == 0
+
+    # P2-7: small total_calls invariant holds whenever inv_calls >= max_investigations
+    for total_calls in (12, 16, 20, 24, 30, 50):
+        for enable_fal in (False, True):
+            qa = QuotaAllocation.compute(
+                total_tokens=10_000, total_calls=total_calls, enable_falsifier=enable_fal
+            )
+            if qa.investigate_total_quota.max_calls >= qa.max_investigations:
+                assert (
+                    qa.per_hypothesis_quota.max_calls * qa.max_investigations
+                    <= qa.investigate_total_quota.max_calls
+                )

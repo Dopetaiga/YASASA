@@ -325,7 +325,7 @@ def run_agent_investigation_stages(
                         "with no new pivots"
                     )
                     break
-            elif res.status in {"CONFIRMED", "NEEDS_REVIEW"}:
+            else:
                 consecutive_disproved = 0
 
     timings["INVESTIGATE"] = (time.monotonic_ns() - t_inv) // 1_000_000

@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 import httpx
+import pytest
 
 from yasasa.caseboard import AnchorRef, CaseboardStore
 from yasasa.config import Endpoint, Settings
@@ -587,5 +588,110 @@ def test_pivot_resets_consecutive_disproved_early_stop(tmp_path: Path) -> None:
         # the loop continued and picked up the pivot + H4!
         assert any(h.origin == "pivot" for h in out.caseboard_report.hypotheses)
         assert sum(1 for h in out.caseboard_report.hypotheses if h.status == "DISPROVED") >= 4
+    finally:
+        staging.cleanup()
+
+
+def test_dropped_single_cap_resets_consecutive_disproved_streak(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from yasasa.pipeline import agent_orchestrator
+
+    repo = tmp_path / "repo"
+    (repo / "app").mkdir(parents=True)
+    for i in range(4):
+        (repo / "app" / f"f{i}.py").write_text("x = 1\n", encoding="utf-8")
+    staging = create_staging_view(repo, excluded_dirs=(), allowed_extensions=(".py",))
+    try:
+        sandbox = StagingFileSandbox(staging.staging_dir, staging.model_accessible_files)
+        store = CaseboardStore(run_id="r_cap", accessible_files=staging.model_accessible_files)
+        findings = _setup_findings(4)
+        settings = Settings(
+            audit_profile="agent",
+            early_stop_disproved=True,
+            strong=[Endpoint(base_url="http://127.0.0.1:9001/v1", model="strong-m")],  # type: ignore[arg-type]
+            cache_path=tmp_path / "ccap.db",
+            max_llm_calls=40,
+            max_total_tokens=100_000,
+        )
+        quota = QuotaAllocation.compute(
+            total_tokens=100_000, total_calls=40, enable_falsifier=False
+        )
+        seq = iter(["DISPROVED", "DISPROVED", "DROPPED_SINGLE_CAP", "DISPROVED"])
+
+        def _fake_investigate(
+            _self: object, *, hypothesis: object, **_kwargs: object
+        ) -> HypothesisInvestigationResult:
+            st = next(seq)
+            return HypothesisInvestigationResult(
+                hypothesis_id=hypothesis.id,  # type: ignore[attr-defined]
+                status=st,  # type: ignore[arg-type]
+                verdict_summary="fake",
+                error_reason="cap" if st == "DROPPED_SINGLE_CAP" else None,
+            )
+
+        monkeypatch.setattr(
+            agent_orchestrator.HypothesisInvestigator, "investigate", _fake_investigate
+        )
+
+        def _planner_handler(_req: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": json.dumps(
+                                    {
+                                        "hypotheses": [
+                                            {
+                                                "title": f"H{i}",
+                                                "vuln_class": "CWE-78",
+                                                "origin": "yasa",
+                                                "planner_tier": "high",
+                                                "attacker_premise": "p",
+                                                "expected_failure": "e",
+                                                "seed_file": f"app/f{i}.py",
+                                                "line_start": 1,
+                                                "line_end": 1,
+                                                "source_ids": [f"ch_a:{findings[i].finding_id}"],
+                                            }
+                                            for i in range(4)
+                                        ],
+                                        "unselected": [],
+                                    }
+                                ),
+                            },
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 20, "total_tokens": 40},
+                },
+            )
+
+        with TieredModelGateway(
+            settings,
+            target=repo,
+            transport=httpx.MockTransport(_planner_handler),
+            sleep=lambda _: None,
+        ) as gw:
+            out = run_agent_investigation_stages(
+                settings=settings,
+                store=store,
+                gateway=gw,
+                sandbox=sandbox,
+                verifier=EvidenceVerifier(),
+                repo_fingerprint=staging.repo_fingerprint,
+                rule_bundle_hash="a" * 64,
+                findings=findings,
+                signals=(),
+                quota=quota,
+            )
+        assert out.caseboard_report.early_stopped is False
+        assert sum(1 for h in out.caseboard_report.hypotheses if h.status == "DISPROVED") == 3
+        assert (
+            sum(1 for h in out.caseboard_report.hypotheses if h.status == "DROPPED_SINGLE_CAP") == 1
+        )
     finally:
         staging.cleanup()

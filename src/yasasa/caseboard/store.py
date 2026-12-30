@@ -6,7 +6,9 @@ import hashlib
 from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 
-from yasasa.security import Redactor
+from pydantic import ValidationError
+
+from yasasa.security import RedactionError, Redactor
 
 from .dedup import (
     DedupKey,
@@ -14,6 +16,7 @@ from .dedup import (
     is_duplicate_key,
     normalize_dedup_file,
     normalize_dedup_symbol,
+    validate_accessible_repo_path,
 )
 from .schemas import (
     MAX_ENTRY_SURFACES,
@@ -36,7 +39,13 @@ from .schemas import (
     PlannerTier,
     TrustBoundary,
     UnselectedSignal,
+    clamp_redacted_text,
 )
+
+_VALID_HELPER_VERDICTS: frozenset[str] = frozenset(
+    {"safe_sanitizer", "unsafe_bypassable", "neutral", "unknown"}
+)
+_VALID_PLANNER_TIERS: frozenset[str] = frozenset({"critical", "high", "medium"})
 
 _DROPPED_STATUSES: frozenset[HypothesisStatus] = frozenset(
     {"DROPPED_SINGLE_CAP", "DROPPED_GLOBAL_BUDGET", "DROPPED_DEDUP"}
@@ -182,18 +191,22 @@ class CaseboardStore:
         line_end: int,
     ) -> HelperNoteResult:
         """Validate, redact (Fail-Closed on RedactionError), store, and evict deterministically."""
-        norm_file = normalize_dedup_file(file_path)
-        if not norm_file or ".." in norm_file.split("/") or norm_file.startswith("/"):
-            return HelperNoteResult(False, "INVALID_PATH", f"Invalid file path: {norm_file}")
-        if self.accessible_files is not None and norm_file not in self.accessible_files:
-            return HelperNoteResult(
-                False,
-                "DENIED_POLICY",
-                f"File '{norm_file}' is not in model_accessible_files",
-            )
+        norm_file, path_err_code, path_err_msg = validate_accessible_repo_path(
+            file_path, self.accessible_files
+        )
+        if path_err_code is not None or norm_file is None:
+            return HelperNoteResult(False, path_err_code or "INVALID_PATH", path_err_msg or "")
+        if not isinstance(symbol, str):
+            return HelperNoteResult(False, "INVALID_ARGUMENT", "symbol must be a string")
         clean_symbol = symbol.strip()
         if not clean_symbol or len(clean_symbol) > 128:
             return HelperNoteResult(False, "INVALID_ARGUMENT", "symbol must be 1..128 chars")
+        if verdict not in _VALID_HELPER_VERDICTS:
+            return HelperNoteResult(
+                False,
+                "INVALID_ARGUMENT",
+                f"verdict must be one of {sorted(_VALID_HELPER_VERDICTS)}",
+            )
         if type(line_start) is not int or type(line_end) is not int:
             return HelperNoteResult(
                 False, "INVALID_ARGUMENT", "line_start and line_end must be integers"
@@ -202,7 +215,11 @@ class CaseboardStore:
             return HelperNoteResult(
                 False, "INVALID_ARGUMENT", "Require 1 <= line_start <= line_end"
             )
-        if len(summary) > MAX_HELPER_SUMMARY_CHARS or not summary.strip():
+        if (
+            not isinstance(summary, str)
+            or len(summary) > MAX_HELPER_SUMMARY_CHARS
+            or not summary.strip()
+        ):
             return HelperNoteResult(
                 False,
                 "INVALID_ARGUMENT",
@@ -210,20 +227,26 @@ class CaseboardStore:
             )
 
         # RedactionError MUST propagate Fail-Closed — never caught here!
-        redacted_summary = self._redact_text(summary.strip())[:MAX_HELPER_SUMMARY_CHARS]
+        redacted_summary = clamp_redacted_text(
+            self._redact_text(summary.strip()), MAX_HELPER_SUMMARY_CHARS
+        )
         if not redacted_summary.strip():
             return HelperNoteResult(False, "INVALID_ARGUMENT", "summary empty after redaction")
 
         self._helper_seq += 1
-        note = HelperNote(
-            file_path=norm_file,
-            symbol=clean_symbol,
-            verdict=verdict,
-            summary=redacted_summary,
-            line_start=line_start,
-            line_end=line_end,
-            last_referenced_seq=self._helper_seq,
-        )
+        try:
+            note = HelperNote(
+                file_path=norm_file,
+                symbol=clean_symbol,
+                verdict=verdict,
+                summary=redacted_summary,
+                line_start=line_start,
+                line_end=line_end,
+                last_referenced_seq=self._helper_seq,
+            )
+        except ValidationError as exc:
+            self._helper_seq -= 1
+            return HelperNoteResult(False, "INVALID_ARGUMENT", str(exc)[:200])
 
         for idx, existing in enumerate(self.reviewed_helpers):
             if existing.file_path == norm_file and existing.symbol == clean_symbol:
@@ -278,11 +301,24 @@ class CaseboardStore:
         """Insert a depth=0 hypothesis, returning DROPPED_DEDUP record if duplicated."""
         if len(self.hypotheses) >= MAX_HYPOTHESES:
             return None
-        norm_seeds = [normalize_dedup_file(p) for p in seed_files if p.strip()]
-        if not norm_seeds or not seed_anchors:
+        if not seed_files or not seed_anchors:
             raise ValueError("Hypothesis requires non-empty seed_files and seed_anchors")
-        primary_anchor = seed_anchors[0]
-        norm_file = normalize_dedup_file(primary_anchor.file_path)
+        norm_seeds: list[str] = []
+        for raw_sf in seed_files:
+            val_sf, err_code, err_msg = validate_accessible_repo_path(raw_sf, self.accessible_files)
+            if err_code is not None or val_sf is None:
+                raise ValueError(f"{err_code}: {err_msg}")
+            norm_seeds.append(val_sf)
+        validated_anchors: list[AnchorRef] = []
+        for anchor in seed_anchors:
+            val_af, err_code, err_msg = validate_accessible_repo_path(
+                anchor.file_path, self.accessible_files
+            )
+            if err_code is not None or val_af is None:
+                raise ValueError(f"{err_code}: {err_msg}")
+            validated_anchors.append(anchor.model_copy(update={"file_path": val_af}))
+        primary_anchor = validated_anchors[0]
+        norm_file = primary_anchor.file_path
         norm_sym = normalize_dedup_symbol(
             dedup_symbol if dedup_symbol is not None else primary_anchor.symbol
         )
@@ -315,20 +351,17 @@ class CaseboardStore:
             id=rec_id,
             parent_id=None,
             depth=0,
-            title=self._redact_text(title.strip())[:160],
+            title=clamp_redacted_text(self._redact_text(title.strip()), 160),
             vuln_class=vuln_class.strip()[:64],
             origin=origin,
             planner_tier=planner_tier,
             priority=max(1, min(100, priority)),
             status=status,
             drop_reason=drop_reason,
-            attacker_premise=self._redact_text(attacker_premise.strip())[:400],
-            expected_failure=self._redact_text(expected_failure.strip())[:400],
+            attacker_premise=clamp_redacted_text(self._redact_text(attacker_premise.strip()), 400),
+            expected_failure=clamp_redacted_text(self._redact_text(expected_failure.strip()), 400),
             seed_files=norm_seeds,
-            seed_anchors=[
-                a.model_copy(update={"file_path": normalize_dedup_file(a.file_path)})
-                for a in seed_anchors
-            ],
+            seed_anchors=validated_anchors,
             dedup_file=norm_file,
             dedup_symbol=norm_sym,
             dedup_line_bucket=bucket,
@@ -380,19 +413,45 @@ class CaseboardStore:
                 f"Total hypothesis record cap ({MAX_HYPOTHESES}) reached",
             )
 
-        norm_file = normalize_dedup_file(seed_file)
-        if not norm_file or ".." in norm_file.split("/") or norm_file.startswith("/"):
-            return PivotProposalResult(False, "INVALID_PATH", f"Invalid seed_file: {norm_file}")
-        if self.accessible_files is not None and norm_file not in self.accessible_files:
-            return PivotProposalResult(
-                False,
-                "DENIED_POLICY",
-                f"seed_file '{norm_file}' is not in model_accessible_files",
-            )
+        norm_file, path_err_code, path_err_msg = validate_accessible_repo_path(
+            seed_file, self.accessible_files
+        )
+        if path_err_code is not None or norm_file is None:
+            return PivotProposalResult(False, path_err_code or "INVALID_PATH", path_err_msg or "")
         if type(line_start) is not int or type(line_end) is not int or line_start < 1:
             return PivotProposalResult(False, "INVALID_ARGUMENT", "Invalid line range")
         if line_end < line_start:
             return PivotProposalResult(False, "INVALID_ARGUMENT", "line_end must be >= line_start")
+        if planner_tier not in _VALID_PLANNER_TIERS:
+            return PivotProposalResult(
+                False,
+                "INVALID_ARGUMENT",
+                f"planner_tier must be one of {sorted(_VALID_PLANNER_TIERS)}",
+            )
+        if not isinstance(title, str) or not title.strip():
+            return PivotProposalResult(False, "INVALID_ARGUMENT", "title must be non-blank")
+        if (
+            not isinstance(vuln_class, str)
+            or not vuln_class.strip()
+            or len(vuln_class.strip()) > 64
+        ):
+            return PivotProposalResult(
+                False, "INVALID_ARGUMENT", "vuln_class must be 1..64 non-blank chars"
+            )
+        if not isinstance(attacker_premise, str) or not attacker_premise.strip():
+            return PivotProposalResult(
+                False, "INVALID_ARGUMENT", "attacker_premise must be non-blank"
+            )
+        if not isinstance(expected_failure, str) or not expected_failure.strip():
+            return PivotProposalResult(
+                False, "INVALID_ARGUMENT", "expected_failure must be non-blank"
+            )
+        if target_symbol is not None and (
+            not isinstance(target_symbol, str) or len(target_symbol.strip()) > 128
+        ):
+            return PivotProposalResult(
+                False, "INVALID_ARGUMENT", "target_symbol must be a string <= 128 chars"
+            )
 
         norm_sym = normalize_dedup_symbol(target_symbol)
         bucket = compute_line_bucket(line_start)
@@ -413,16 +472,44 @@ class CaseboardStore:
             }
         )
         # RedactionError propagates Fail-Closed!
-        red_title = self._redact_text(title.strip())[:160]
-        red_premise = self._redact_text(attacker_premise.strip())[:400]
-        red_expected = self._redact_text(expected_failure.strip())[:400]
-        anchor = AnchorRef(
-            file_path=norm_file, line_start=line_start, line_end=line_end, symbol=norm_sym
-        )
+        red_title = clamp_redacted_text(self._redact_text(title.strip()), 160)
+        red_premise = clamp_redacted_text(self._redact_text(attacker_premise.strip()), 400)
+        red_expected = clamp_redacted_text(self._redact_text(expected_failure.strip()), 400)
+        try:
+            anchor = AnchorRef(
+                file_path=norm_file, line_start=line_start, line_end=line_end, symbol=norm_sym
+            )
 
-        dup = self._find_duplicate(cand_key)
-        if dup is not None:
-            dropped = HypothesisRecord(
+            dup = self._find_duplicate(cand_key)
+            if dup is not None:
+                dropped = HypothesisRecord(
+                    id=rec_id,
+                    parent_id=parent_id,
+                    depth=1,
+                    title=red_title,
+                    vuln_class=vuln_class.strip()[:64],
+                    origin="pivot",
+                    planner_tier=planner_tier,
+                    priority=max(1, min(100, priority)),
+                    status="DROPPED_DEDUP",
+                    drop_reason=f"Duplicate of hypothesis {dup.id}",
+                    attacker_premise=red_premise,
+                    expected_failure=red_expected,
+                    seed_files=[norm_file],
+                    seed_anchors=[anchor],
+                    dedup_file=norm_file,
+                    dedup_symbol=norm_sym,
+                    dedup_line_bucket=bucket,
+                )
+                self.hypotheses.append(dropped)
+                return PivotProposalResult(
+                    False,
+                    "DROPPED_DEDUP",
+                    f"Duplicate of existing hypothesis {dup.id}; recorded as DROPPED_DEDUP",
+                    record=dropped,
+                )
+
+            record = HypothesisRecord(
                 id=rec_id,
                 parent_id=parent_id,
                 depth=1,
@@ -431,8 +518,7 @@ class CaseboardStore:
                 origin="pivot",
                 planner_tier=planner_tier,
                 priority=max(1, min(100, priority)),
-                status="DROPPED_DEDUP",
-                drop_reason=f"Duplicate of hypothesis {dup.id}",
+                status="OPEN",
                 attacker_premise=red_premise,
                 expected_failure=red_expected,
                 seed_files=[norm_file],
@@ -441,32 +527,10 @@ class CaseboardStore:
                 dedup_symbol=norm_sym,
                 dedup_line_bucket=bucket,
             )
-            self.hypotheses.append(dropped)
-            return PivotProposalResult(
-                False,
-                "DROPPED_DEDUP",
-                f"Duplicate of existing hypothesis {dup.id}; recorded as DROPPED_DEDUP",
-                record=dropped,
-            )
-
-        record = HypothesisRecord(
-            id=rec_id,
-            parent_id=parent_id,
-            depth=1,
-            title=red_title,
-            vuln_class=vuln_class.strip()[:64],
-            origin="pivot",
-            planner_tier=planner_tier,
-            priority=max(1, min(100, priority)),
-            status="OPEN",
-            attacker_premise=red_premise,
-            expected_failure=red_expected,
-            seed_files=[norm_file],
-            seed_anchors=[anchor],
-            dedup_file=norm_file,
-            dedup_symbol=norm_sym,
-            dedup_line_bucket=bucket,
-        )
+        except RedactionError:
+            raise
+        except ValidationError as exc:
+            return PivotProposalResult(False, "INVALID_ARGUMENT", str(exc)[:200])
         self.hypotheses.append(record)
         self._pivots_by_parent[parent_id] = self._pivots_by_parent.get(parent_id, 0) + 1
         self._global_pivots_accepted += 1

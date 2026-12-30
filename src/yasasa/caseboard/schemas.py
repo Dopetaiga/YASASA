@@ -8,11 +8,12 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
-from typing import Literal
+from typing import Any, Literal, get_args, get_origin
 
+from annotated_types import MaxLen
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from yasasa.security import RedactionError, Redactor, contains_unredacted_credential
+from yasasa.security import REDACTED_TOKEN, RedactionError, Redactor, contains_unredacted_credential
 
 CASEBOARD_SCHEMA_VERSION: Literal["caseboard_v1"] = "caseboard_v1"
 CASEBOARD_FILENAME = "caseboard.json"
@@ -199,16 +200,95 @@ class CaseboardReport(BaseModel):
     unselected_signals: list[UnselectedSignal] = Field(default_factory=list)
 
 
+def _strip_partial_redacted_tail(text: str) -> str:
+    """Drop a trailing partial `[REDAC...` fragment left by hard length slicing."""
+    idx = text.rfind("[")
+    if idx == -1:
+        return text
+    tail = text[idx:]
+    if len(tail) < len(REDACTED_TOKEN) and REDACTED_TOKEN.startswith(tail):
+        return text[:idx]
+    return text
+
+
+def clamp_redacted_text(value: str, max_length: int) -> str:
+    """Clamp redacted text to max_length without leaving partial `[REDAC...` tokens."""
+    if len(value) <= max_length:
+        return value
+    cut = value[:max_length]
+    idx = cut.rfind("[")
+    if idx != -1:
+        tail = cut[idx:]
+        if len(tail) < len(REDACTED_TOKEN) and REDACTED_TOKEN.startswith(tail):
+            prefix = cut[:idx]
+            if len(prefix) + len(REDACTED_TOKEN) <= max_length:
+                return prefix + REDACTED_TOKEN
+            return prefix
+    return cut
+
+
+def _extract_max_length(field_info: Any) -> int | None:
+    for meta in getattr(field_info, "metadata", ()):
+        if isinstance(meta, MaxLen):
+            return meta.max_length
+    return None
+
+
+def _unwrap_model_type(annotation: Any) -> type[BaseModel] | None:
+    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+        return annotation
+    origin = get_origin(annotation)
+    if origin is list:
+        args = get_args(annotation)
+        if args:
+            return _unwrap_model_type(args[0])
+    elif origin is not None:
+        for arg in get_args(annotation):
+            if arg is type(None):
+                continue
+            model = _unwrap_model_type(arg)
+            if model is not None:
+                return model
+    return None
+
+
+def _clamp_model_payload(model_cls: type[BaseModel], data: dict[str, Any]) -> dict[str, Any]:
+    out = dict(data)
+    for field_name, field_info in model_cls.model_fields.items():
+        if field_name not in out or out[field_name] is None:
+            continue
+        if get_origin(field_info.annotation) is Literal:
+            continue
+        value = out[field_name]
+        max_len = _extract_max_length(field_info)
+        if isinstance(value, str) and max_len is not None:
+            out[field_name] = clamp_redacted_text(value, max_len)
+        elif isinstance(value, dict):
+            nested_cls = _unwrap_model_type(field_info.annotation)
+            if nested_cls is not None:
+                out[field_name] = _clamp_model_payload(nested_cls, value)
+        elif isinstance(value, list):
+            nested_cls = _unwrap_model_type(field_info.annotation)
+            if nested_cls is not None:
+                out[field_name] = [
+                    _clamp_model_payload(nested_cls, item) if isinstance(item, dict) else item
+                    for item in value
+                ]
+    return out
+
+
 def sanitize_caseboard_report(
     report: CaseboardReport,
     *,
     extra_secrets: Sequence[str] = (),
 ) -> CaseboardReport:
-    """Redact all string fields of a CaseboardReport Fail-Closed and re-validate strictly."""
+    """Redact all string fields of a CaseboardReport Fail-Closed, clamp, and re-validate."""
     redactor = Redactor((), extra_secrets=extra_secrets)
     raw = json.dumps(report.model_dump(mode="json"), ensure_ascii=False, sort_keys=True)
     cleaned_json = redactor.json_text(raw)
-    checked = CaseboardReport.model_validate_json(cleaned_json, strict=True)
+    decoded = json.loads(cleaned_json)
+    clamped = _clamp_model_payload(CaseboardReport, decoded)
+    checked = CaseboardReport.model_validate(clamped, strict=True)
     encoded = json.dumps(checked.model_dump(mode="json"), ensure_ascii=False, sort_keys=True)
     if contains_unredacted_credential(encoded, extra_secrets):
         raise RedactionError("Unredacted credential detected in serialized caseboard")

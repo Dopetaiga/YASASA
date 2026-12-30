@@ -10,7 +10,11 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from ..caseboard.dedup import normalize_dedup_file, normalize_vuln_class
+from ..caseboard.dedup import (
+    normalize_dedup_file,
+    normalize_vuln_class,
+    validate_accessible_repo_path,
+)
 from ..caseboard.schemas import (
     MAX_INITIAL_HYPOTHESES,
     AnchorRef,
@@ -419,7 +423,24 @@ class HypothesisPlanner:
         seen_dirs: set[str] = set()
 
         for idx, draft in enumerate(plan_data.hypotheses[:MAX_INITIAL_HYPOTHESES]):
-            seed_file = normalize_dedup_file(draft.seed_file)
+            seed_file, path_err_code, _path_err_msg = validate_accessible_repo_path(
+                draft.seed_file, store.accessible_files
+            )
+            if path_err_code is not None or seed_file is None:
+                for sid in draft.source_ids:
+                    if sid in items_by_id and sid not in accounted_ids:
+                        accounted_ids.add(sid)
+                        item = items_by_id[sid]
+                        cutoff_unselected.append(
+                            UnselectedSignal(
+                                source=item.source,
+                                file_path=item.file_path,
+                                line_start=item.line_start,
+                                vuln_class=item.vuln_class[:64],
+                                reason="LOW_RISK",
+                            )
+                        )
+                continue
             bonus = 0
             for sid in draft.source_ids:
                 if sid in items_by_id:

@@ -175,3 +175,33 @@ def test_serialize_caseboard_redacts_and_fails_closed(monkeypatch: pytest.Monkey
     monkeypatch.setattr(Redactor, "json_text", _boom)
     with pytest.raises(RedactionError):
         serialize_caseboard(report)
+
+
+def test_sanitize_caseboard_clamps_redaction_expansion_without_partial_tokens() -> None:
+    import re
+
+    from yasasa.caseboard.schemas import sanitize_caseboard_report
+
+    partial_re = re.compile(r"\[(?:R(?:E(?:D(?:A(?:C(?:T(?:E(?:D)?)?)?)?)?)?)?)?$")
+    hyp = _hyp(1).model_copy(update={"title": "a" * 155 + " xy1"})
+    note = HelperNote(
+        file_path="app/auth.py",
+        symbol="check",
+        verdict="unsafe_bypassable",
+        summary="x" * 290 + " api_key=1",
+        line_start=1,
+        line_end=2,
+        last_referenced_seq=1,
+    )
+    report = CaseboardReport(run_id="r_clamp", reviewed_helpers=[note], hypotheses=[hyp])
+    cleaned = sanitize_caseboard_report(report, extra_secrets=("xy1",))
+
+    assert len(cleaned.reviewed_helpers[0].summary) <= 300
+    assert len(cleaned.hypotheses[0].title) <= 160
+    assert not partial_re.search(cleaned.reviewed_helpers[0].summary)
+    assert not partial_re.search(cleaned.hypotheses[0].title)
+    assert "xy1" not in cleaned.hypotheses[0].title
+
+    encoded = serialize_caseboard(report, extra_secrets=("xy1",))
+    assert not contains_unredacted_credential(encoded, ("xy1",))
+    assert "[REDAC" not in encoded.replace("[REDACTED]", "")

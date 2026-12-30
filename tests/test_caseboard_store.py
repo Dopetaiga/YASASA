@@ -343,3 +343,141 @@ def test_caseboard_digest_deterministic_bounded_and_injection_hardened() -> None
     assert d1.endswith(DIGEST_CLOSE_TAG)
     assert d1.count(DIGEST_CLOSE_TAG) == 1  # Injection escaped
     assert "LOCAL_PRIORITY_MARKER" in d1
+
+
+def test_raw_path_and_state_write_validation_boundaries() -> None:
+    store = CaseboardStore(run_id="r_val", accessible_files=["app/ok.py"])
+
+    # P1-2: add_initial_hypothesis rejects traversal and inaccessible files
+    for bad_seed in ("../../etc/passwd", ".env", "/app/ok.py", "C:/Windows/win.ini"):
+        with pytest.raises(ValueError):
+            store.add_initial_hypothesis(
+                title="Bad seed",
+                vuln_class="CWE-22",
+                origin="yasa",
+                planner_tier="high",
+                priority=80,
+                attacker_premise="p",
+                expected_failure="e",
+                seed_files=[bad_seed],
+                seed_anchors=[AnchorRef(file_path=bad_seed, line_start=1, line_end=1)],
+            )
+
+    parent = store.add_initial_hypothesis(
+        title="Valid parent",
+        vuln_class="CWE-78",
+        origin="yasa",
+        planner_tier="high",
+        priority=80,
+        attacker_premise="p",
+        expected_failure="e",
+        seed_files=["app/ok.py"],
+        seed_anchors=[AnchorRef(file_path="app/ok.py", line_start=1, line_end=2)],
+    )
+    assert parent is not None
+
+    # P1-3: leading slash bypass blocked even when accessible_files is None
+    unrestricted = CaseboardStore(run_id="r_unres", accessible_files=None)
+    p_unres = unrestricted.add_initial_hypothesis(
+        title="Unres parent",
+        vuln_class="CWE-78",
+        origin="yasa",
+        planner_tier="high",
+        priority=80,
+        attacker_premise="p",
+        expected_failure="e",
+        seed_files=["app/ok.py"],
+        seed_anchors=[AnchorRef(file_path="app/ok.py", line_start=1, line_end=2)],
+    )
+    assert p_unres is not None
+    abs_res = unrestricted.propose_hypothesis(
+        parent_id=p_unres.id,
+        title="Abs path",
+        vuln_class="CWE-22",
+        planner_tier="medium",
+        priority=50,
+        attacker_premise="p",
+        expected_failure="e",
+        seed_file="/etc/passwd",
+        line_start=1,
+        line_end=1,
+    )
+    assert not abs_res.accepted and abs_res.status_code == "INVALID_PATH"
+
+    # P1-3: /app/ok.py rejected even when app/ok.py IS accessible
+    lead_slash = store.propose_hypothesis(
+        parent_id=parent.id,
+        title="Leading slash",
+        vuln_class="CWE-22",
+        planner_tier="medium",
+        priority=50,
+        attacker_premise="p",
+        expected_failure="e",
+        seed_file="/app/ok.py",
+        line_start=1,
+        line_end=1,
+    )
+    assert not lead_slash.accepted and lead_slash.status_code == "INVALID_PATH"
+
+    # P1-3: blank fields, over-long vuln_class, invalid planner_tier return INVALID_ARGUMENT
+    for kwargs in (
+        {"title": "   "},
+        {"attacker_premise": "   "},
+        {"expected_failure": ""},
+        {"vuln_class": "CWE-" + "1" * 70},
+        {"planner_tier": "ultra"},
+    ):
+        params: dict[str, object] = {
+            "parent_id": parent.id,
+            "title": "Valid",
+            "vuln_class": "CWE-22",
+            "planner_tier": "medium",
+            "priority": 50,
+            "attacker_premise": "p",
+            "expected_failure": "e",
+            "seed_file": "app/ok.py",
+            "line_start": 10,
+            "line_end": 12,
+        }
+        params.update(kwargs)
+        bad = store.propose_hypothesis(**params)  # type: ignore[arg-type]
+        assert not bad.accepted and bad.status_code == "INVALID_ARGUMENT"
+
+    # P1-3: invalid helper verdict & leading slash rejected cleanly
+    bad_verdict = store.record_helper_note(
+        file_path="app/ok.py",
+        symbol="fn",
+        verdict="bogus",  # type: ignore[arg-type]
+        summary="desc",
+        line_start=1,
+        line_end=2,
+    )
+    assert not bad_verdict.accepted and bad_verdict.status_code == "INVALID_ARGUMENT"
+    bad_helper_path = store.record_helper_note(
+        file_path="/app/ok.py",
+        symbol="fn",
+        verdict="neutral",
+        summary="desc",
+        line_start=1,
+        line_end=2,
+    )
+    assert not bad_helper_path.accepted and bad_helper_path.status_code == "INVALID_PATH"
+
+
+def test_digest_strips_ascii_control_characters() -> None:
+    store = CaseboardStore(run_id="r_ctrl")
+    store.set_map_profile(
+        archetype="mixed",
+        trust_boundaries=[
+            TrustBoundary(
+                id="tb1",
+                name="Ctrl\x00\x07\x1b[31mTest",
+                untrusted_source="src\x08val",
+                privileged_sink="sink\x7fcall",
+            )
+        ],
+    )
+    digest = render_caseboard_digest(store)
+    for bad in ("\x00", "\x07", "\x08", "\x1b", "\x7f"):
+        assert bad not in digest
+    assert "Ctrl[31mTest" in digest

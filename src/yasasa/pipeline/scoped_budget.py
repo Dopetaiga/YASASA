@@ -80,7 +80,9 @@ class QuotaAllocation:
         if per_hyp_tokens * max_investigations > inv_tokens:
             per_hyp_tokens = inv_tokens // max_investigations
 
-        # Call allocations floored proportionally with documented minimums when budget permits
+        # Call allocations floored proportionally with documented minimums when budget permits.
+        # Note: for tiny total_calls (< 20 under Quota A or < 25 under Quota B), minimum-1 stage
+        # floors apply to MAP/HYPOTHESIZE/FALSIFIER before INVESTIGATE receives the remainder.
         map_calls = (total_calls * 10) // 100
         hyp_calls = (total_calls * 10) // 100
         inv_calls = (total_calls * inv_pct) // 100
@@ -99,7 +101,9 @@ class QuotaAllocation:
         per_hyp_calls = (total_calls * per_hyp_pct) // 100
         if total_calls >= 4 and per_hyp_calls < 2:
             per_hyp_calls = min(2, inv_calls) if inv_calls > 0 else 0
-        if max_investigations > 0 and per_hyp_calls > inv_calls:
+        if inv_calls >= max_investigations:
+            per_hyp_calls = min(per_hyp_calls, max(1, inv_calls // max_investigations))
+        elif max_investigations > 0 and per_hyp_calls > inv_calls:
             per_hyp_calls = inv_calls
 
         return cls(
@@ -166,6 +170,9 @@ class _ScopedBudgetProxy:
     def add_settlement_listener(self, listener: object) -> None:
         self._tracker.add_settlement_listener(listener)  # type: ignore[arg-type]
 
+    def remove_settlement_listener(self, listener: object) -> None:
+        self._tracker.remove_settlement_listener(listener)  # type: ignore[arg-type]
+
     def telemetry_fields(self) -> dict[str, object]:
         return self._tracker.telemetry_fields()
 
@@ -228,10 +235,28 @@ class ScopedBudgetView:
         self.scope_tripped: bool = False
         self.trip_reason: str | None = None
 
+        self._listener_enabled = register_listener
         self._listener_registered = False
-        if register_listener:
-            self._tracker.add_settlement_listener(self._on_settlement)
-            self._listener_registered = True
+        self._active_depth = 0
+
+    def _acquire_listener(self) -> None:
+        if not self._listener_enabled:
+            return
+        with self._lock:
+            self._active_depth += 1
+            if not self._listener_registered:
+                self._tracker.add_settlement_listener(self._on_settlement)
+                self._listener_registered = True
+
+    def _release_listener(self) -> None:
+        if not self._listener_enabled:
+            return
+        with self._lock:
+            if self._active_depth > 0:
+                self._active_depth -= 1
+            if self._active_depth == 0 and self._listener_registered:
+                self._tracker.remove_settlement_listener(self._on_settlement)
+                self._listener_registered = False
 
     def _on_settlement(self, _tier: Tier, reserved: int, usage: Usage) -> None:
         # Credit only while this scope is active in the current ContextVar chain.
@@ -340,16 +365,19 @@ class ScopedBudgetView:
     @contextmanager
     def activate(self) -> Iterator[ScopedBudgetView]:
         """Mark this scope active for BudgetTracker settlement listener attribution."""
+        self._acquire_listener()
         current = _ACTIVE_SCOPES.get()
         token = _ACTIVE_SCOPES.set((*current, self))
         try:
             yield self
         finally:
             _ACTIVE_SCOPES.reset(token)
+            self._release_listener()
 
     @contextmanager
     def bind_gateway(self, gateway: TieredModelGateway) -> Iterator[ScopedBudgetView]:
         """Temporarily wrap gateway.budget to enforce this scope (and any parent scopes)."""
+        self._acquire_listener()
         prev_budget = gateway.budget
         current = _ACTIVE_SCOPES.get()
         new_stack = (*current, self)
@@ -360,3 +388,4 @@ class ScopedBudgetView:
         finally:
             gateway.budget = prev_budget
             _ACTIVE_SCOPES.reset(token)
+            self._release_listener()

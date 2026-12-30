@@ -287,3 +287,57 @@ def test_mixing_state_write_with_terminal_tool_rejected(tmp_path: Path) -> None:
         assert store.reviewed_helpers == []  # Mixing rejected before execution
     finally:
         staging.cleanup()
+
+
+def test_enclosing_investigate_budget_trip_marks_dropped_global_budget(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    (repo / "app").mkdir(parents=True)
+    (repo / "app" / "routes.py").write_text("x = 1\n", encoding="utf-8")
+    staging = create_staging_view(repo, excluded_dirs=(), allowed_extensions=(".py",))
+    try:
+        sandbox = StagingFileSandbox(staging.staging_dir, staging.model_accessible_files)
+        store = CaseboardStore(run_id="r_enc", accessible_files=staging.model_accessible_files)
+        hyp = store.add_initial_hypothesis(
+            title="Test enclosing cap",
+            vuln_class="CWE-20",
+            origin="yasa",
+            planner_tier="medium",
+            priority=50,
+            attacker_premise="p",
+            expected_failure="e",
+            seed_files=["app/routes.py"],
+            seed_anchors=[AnchorRef(file_path="app/routes.py", line_start=1, line_end=1)],
+        )
+        assert hyp is not None
+
+        settings = Settings(
+            strong=[Endpoint(base_url="http://127.0.0.1:9001/v1", model="strong-m")],  # type: ignore[arg-type]
+            cache_path=tmp_path / "cache.db",
+            max_llm_calls=10,
+            max_total_tokens=20_000,
+        )
+        with TieredModelGateway(
+            settings,
+            target=repo,
+            transport=httpx.MockTransport(lambda _r: httpx.Response(200)),
+            sleep=lambda _: None,
+        ) as gw:
+            # Enclosing investigate budget has 0 calls remaining; single hyp has plenty.
+            inv_budget = ScopedBudgetView(
+                gw.budget, name="INVESTIGATE", max_tokens=10_000, max_calls=0
+            )
+            hyp_budget = ScopedBudgetView(gw.budget, name="H1", max_tokens=5_000, max_calls=5)
+            res = HypothesisInvestigator(gw, EvidenceVerifier()).investigate(
+                store=store,
+                hypothesis=hyp,
+                sandbox=sandbox,
+                repo_fingerprint=staging.repo_fingerprint,
+                rule_bundle_hash="a" * 64,
+                hyp_budget=hyp_budget,
+                investigate_budget=inv_budget,
+            )
+        assert res.status == "DROPPED_GLOBAL_BUDGET"
+        assert res.global_budget_tripped is True
+        assert gw.budget.budget_tripped is False
+    finally:
+        staging.cleanup()

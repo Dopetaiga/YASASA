@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from collections.abc import Callable
 from pathlib import PurePosixPath
 
 from .schemas import MAX_DIGEST_CHARS, CaseboardReport, HelperNote, HypothesisRecord
 from .store import CaseboardStore
+
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 DIGEST_OPEN_TAG = '<caseboard_digest untrusted="true">'
 DIGEST_CLOSE_TAG = "</caseboard_digest>"
@@ -25,8 +28,9 @@ _CONCLUDED_STATUSES = frozenset(
 
 
 def _neutralize_untrusted(text: str) -> str:
-    """Prevent untrusted strings from breaking out of the digest wrapper or injecting newlines."""
-    flattened = " ".join(text.splitlines()).strip()
+    """Strip ASCII control chars, flatten lines, and escape angle brackets."""
+    cleaned = _CTRL_CHARS_RE.sub("", text)
+    flattened = " ".join(cleaned.splitlines()).strip()
     return flattened.replace("<", "&lt;").replace(">", "&gt;")
 
 
