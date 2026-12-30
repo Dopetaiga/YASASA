@@ -477,12 +477,16 @@ class ToolDispatcher:
         sandbox: StagingFileSandbox,
         *,
         redact_text: Callable[[str], str] | None = None,
+        redact_file_text: Callable[[str, str], str] | None = None,
         deduplicate: bool = True,
     ) -> None:
         self.sandbox = sandbox
         self._redact = redact_text or (lambda text: text)
+        self._redact_file = redact_file_text
         self._deduplicate = deduplicate
         self._seen_calls: set[tuple[str, str]] = set()
+        self.empty_result_counts: dict[str, int] = {}
+        self.redacted_files: set[str] = set()
 
     @staticmethod
     def validate_turn_calls(raw_calls: Sequence[Mapping[str, Any]]) -> list[tuple[str, str, dict]]:
@@ -556,15 +560,40 @@ class ToolDispatcher:
         except SandboxAccessError:
             return None
 
-    def _encode(self, payload: dict[str, Any], reasons: list[str]) -> str:
-        def clean(value: Any) -> Any:
-            if isinstance(value, dict):
-                return {k: clean(v) if k != "status_code" else v for k, v in value.items()}
-            if isinstance(value, list):
-                return [clean(item) for item in value]
-            return self._redact(value) if isinstance(value, str) else value
+    def _redact_line(self, text: str, rel_path: str) -> str:
+        cleaned = (
+            self._redact_file(text, rel_path)
+            if self._redact_file is not None
+            else self._redact(text)
+        )
+        if cleaned != text:
+            self.redacted_files.add(rel_path)
+        return cleaned
 
-        payload = clean(payload)
+    def _encode(
+        self, payload: dict[str, Any], reasons: list[str], *, source_file: str | None = None
+    ) -> str:
+        def clean(value: Any, active_file: str | None = None) -> Any:
+            if isinstance(value, dict):
+                raw_fp = value.get("file_path")
+                next_file = raw_fp if isinstance(raw_fp, str) and raw_fp else active_file
+                return {
+                    k: clean(v, next_file) if k != "status_code" else v for k, v in value.items()
+                }
+            if isinstance(value, list):
+                return [clean(item, active_file) for item in value]
+            if isinstance(value, str):
+                cleaned = (
+                    self._redact_file(value, active_file)
+                    if self._redact_file is not None and active_file
+                    else self._redact(value)
+                )
+                if cleaned != value and active_file:
+                    self.redacted_files.add(active_file)
+                return cleaned
+            return value
+
+        payload = clean(payload, source_file)
         limit = min(MAX_TOOL_OUTPUT_CHARS, self.sandbox.max_output_chars)
         # Reserve no arbitrary envelope allowance. Measure the complete JSON after every change.
         remaining = limit
@@ -702,7 +731,9 @@ class ToolDispatcher:
         reasons.extend(payload.pop("_reasons", []))
         if truncated and not reasons:
             reasons.append("LINE_LIMIT" if tool_name == "read_file_lines" else "ITEM_LIMIT")
-        redacted_obs = self._encode(payload, reasons)
+        if item_count == 0 and status_code in {"OK", "TRUNCATED", "NOT_FOUND"}:
+            self.empty_result_counts[tool_name] = self.empty_result_counts.get(tool_name, 0) + 1
+        redacted_obs = self._encode(payload, reasons, source_file=safe_path)
         truncated = bool(reasons)
         if ok and truncated:
             status_code = "TRUNCATED"
@@ -831,6 +862,8 @@ class ToolDispatcher:
             if is_jsts_path(norm_path):
                 StagingFileSandbox.check_deadline(deadline)
                 return find_jsts_symbol_definitions(text, names)
+            if not norm_path.endswith(".py"):
+                return []
             tree = _parse_ast_safe(text, norm_path)
             if tree is None:
                 return []
@@ -1000,7 +1033,7 @@ class ToolDispatcher:
             scanned_bytes += nbytes
             for idx, line in enumerate(text.splitlines(), start=1):
                 if pattern.search(line):
-                    snippet = self._redact(line.strip())
+                    snippet = self._redact_line(line.strip(), rel)
                     if len(snippet) > 160:
                         reasons.append("CHAR_LIMIT")
                     hits.append({"file_path": rel, "line": idx, "snippet": snippet[:160]})
@@ -1063,7 +1096,7 @@ class ToolDispatcher:
             for idx, line in enumerate(text.splitlines(), start=1):
                 haystack = line if case_sensitive else line.lower()
                 if needle in haystack:
-                    snippet = self._redact(line.strip())
+                    snippet = self._redact_line(line.strip(), rel)
                     if len(snippet) > MAX_SEARCH_SNIPPET_CHARS:
                         reasons.append("CHAR_LIMIT")
                     hits.append(

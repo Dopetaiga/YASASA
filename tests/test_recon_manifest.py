@@ -36,14 +36,20 @@ def _make_repo(tmp_path: Path) -> Path:
 def test_allows_only_whitelisted_non_symlink_manifests_without_touching_access_policy(
     tmp_path: Path,
 ) -> None:
+    from yasasa.recon.manifest import is_allowed_manifest_basename
+
     repo = _make_repo(tmp_path)
     with create_staging_view(repo) as staging:
-        # StagingView.model_accessible_files and ACCESS_POLICY_VERSION stay untouched!
-        assert ACCESS_POLICY_VERSION == "model_access_v2"
-        assert "pyproject.toml" not in staging.model_accessible_files
-        assert "package.json" not in staging.model_accessible_files
+        # model_access_v3 allows non-sensitive pyproject.toml/package.json while keeping go.mod
+        # exclusive to Stage 0 manifest discovery.
+        assert ACCESS_POLICY_VERSION == "model_access_v3"
+        assert "pyproject.toml" in staging.model_accessible_files
+        assert "package.json" in staging.model_accessible_files
         assert "go.mod" not in staging.model_accessible_files
         assert "app/main.py" in staging.model_accessible_files
+        assert not is_allowed_manifest_basename("requirements-secret.txt")
+        assert not is_allowed_manifest_basename("requirements-prod.txt")
+        assert not is_allowed_manifest_basename("requirements-local.txt")
 
         manifests = discover_manifest_files(
             staging.staging_dir,

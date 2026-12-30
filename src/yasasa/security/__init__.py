@@ -1,6 +1,7 @@
 """Authoritative Fail-Closed security redaction boundary for yasasa."""
 
 from .redaction import (
+    EXEMPT_KEY_NAMES,
     HEADER_FIELD_PATTERN,
     REDACTED_TOKEN,
     REDACTION_POLICY_VERSION,
@@ -13,6 +14,7 @@ from .redaction import (
 )
 
 __all__ = [
+    "EXEMPT_KEY_NAMES",
     "HEADER_FIELD_PATTERN",
     "REDACTED_TOKEN",
     "REDACTION_POLICY_VERSION",

@@ -201,8 +201,18 @@ class TieredModelGateway:
     def offline(self) -> bool:
         return self._offline
 
-    def redact_text(self, text: str) -> str:
-        return self._redact.text(text)
+    def redact_text(
+        self,
+        text: str,
+        *,
+        file_path: str | None = None,
+        track_stats: bool = True,
+    ) -> str:
+        return self._redact.text(text, file_path=file_path, track_stats=track_stats)
+
+    def redaction_stats(self) -> tuple[int, int]:
+        """Return (redacted_lines_count, redacted_files_count) recorded by gateway redactor."""
+        return self._redact.stats()
 
     def redact_json_text(self, text: str) -> str:
         return self._redact.json_text(text)
@@ -226,11 +236,16 @@ class TieredModelGateway:
         redacted: Messages = []
         for msg in messages:
             cleaned: dict[str, Any] = {}
+            is_tool = msg.get("role") == "tool"
             for k, v in msg.items():
                 if isinstance(v, str):
                     cleaned[k] = (
-                        self._redact.json_text(v)
-                        if k == "content" and msg.get("role") == "tool"
+                        self._redact.json_text(
+                            v,
+                            track_stats=False,
+                            allow_payload_file_path=True,
+                        )
+                        if k == "content" and is_tool
                         else self._redact.text(v)
                     )
                 elif k == "tool_calls" and isinstance(v, list):

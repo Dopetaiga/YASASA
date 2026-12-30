@@ -22,7 +22,7 @@ This file is the **single source of truth** for repository-wide rules, invariant
    - Maintain same-trust-domain `(scheme, hostname, port)` locks across multi-turn sessions and sub-loops (`FastCodeLocator`); non-loopback outbound source transfer stays blocked unless explicitly authorized.
    - Subprocesses running `yasa` use minimal env-var allowlists (no LLM keys), isolated temp `cwd`, and `PR_SET_PDEATHSIG(SIGKILL)`.
 4. **Leaf-module import isolation**: Sidecar/report/overlay schemas (e.g., `src/yasasa/runtime_diagnostics.py`, `src/yasasa/recon/schemas.py`) must remain pure leaf modules (stdlib + `pydantic` + `yasasa.security` only) so `tests/test_report_imports.py` continues to pass.
-5. **Policy version bumps on behavior change**: When changing access rules (`ACCESS_POLICY_VERSION`, currently `model_access_v2`) or redaction rules (`REDACTION_POLICY_VERSION`, currently `redaction_v3`), always bump the version constant so stale SQLite `GatewayCache` entries cannot collide or leak old semantics.
+5. **Policy version bumps on behavior change**: When changing access rules (`ACCESS_POLICY_VERSION`, currently `model_access_v3`) or redaction rules (`REDACTION_POLICY_VERSION`, currently `redaction_v4`), always bump the version constant so stale SQLite `GatewayCache` entries cannot collide or leak old semantics.
 6. **Cache & fallback integrity**: Never cache degraded sessions (`LOCATOR_UNAVAILABLE`, endpoint fallback, mixed models, or failed verification). Always re-verify anchors/citations on cache replay.
 
 ## 3. Environment & Verification Gates
@@ -58,7 +58,7 @@ This file is the **single source of truth** for repository-wide rules, invariant
 
 ## 5. Current Key Identifiers & Authoritative Docs
 
-- **Versions**: `loop_v3` · `tools_v3` · `verifier_v2` · `model_access_v2` · `redaction_v3` · `rule_overlay_v1` · `runtime_diagnostics.json 1.0`.
+- **Versions**: `loop_v3` · `tools_v3` · `verifier_v2` · `model_access_v3` · `redaction_v4` · `rule_overlay_v1` · `runtime_diagnostics.json 1.0`.
 - **Frozen compatibility names**: Keep historical enum names (`yasa_agent_round_0`, `yasa_agent_round_n`, `yasa_agent_locator`) and default tool dir `~/.yasa-agent/tools/linux-x86-64/yasa/`.
 - **Authoritative docs**:
   - Architecture overview: [`docs/architecture.md`](docs/architecture.md)

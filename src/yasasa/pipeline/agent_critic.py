@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, cast
 
 from pydantic import ValidationError
@@ -72,6 +72,8 @@ class AgentCriticOutcome:
     verifier_rejected_once: bool | None
     readonly_ms: int
     llm_ms: int
+    empty_result_counts: dict[str, int] = field(default_factory=dict)
+    redacted_files: frozenset[str] = field(default_factory=frozenset)
 
     @property
     def critic_ms(self) -> int:
@@ -174,6 +176,10 @@ class BoundedCriticAgent:
             root_dir=sandbox.staging_dir,
             allowed_files=sandbox.accessible_files,
             require_non_empty=(response.status == "HIGH_CONFIDENCE"),
+            redact_text=lambda s: self.gateway.redact_text(s, track_stats=False),
+            redact_file_text=lambda s, fp: self.gateway.redact_text(
+                s, file_path=fp, track_stats=False
+            ),
         )
 
     def _locator_active(self) -> bool:
@@ -215,7 +221,10 @@ class BoundedCriticAgent:
         tool_names_sorted = sorted(str(t.get("function", {}).get("name", "")) for t in tools_all)
         hash_parts: list[Any] = [
             [
-                {"role": m["role"], "content": self.gateway.redact_text(m["content"])}
+                {
+                    "role": m["role"],
+                    "content": self.gateway.redact_text(m["content"], track_stats=False),
+                }
                 for m in initial_messages
             ],
             layout,
@@ -252,6 +261,7 @@ class BoundedCriticAgent:
         verify_ns = 0
         loop_out = None
         replay_rejected = None
+        dispatcher_ref: ToolDispatcher | None = None
 
         def finish(verdict: AuditVerdict, budget_tripped: bool) -> AgentCriticOutcome:
             reason = loop_out.terminated_reason if loop_out else None
@@ -259,6 +269,10 @@ class BoundedCriticAgent:
             rejected = loop_out.verifier_rejected_once if loop_out else replay_rejected
             llm_ms = loop_out.llm_ms if loop_out else 0
             readonly_ms = loop_out.readonly_ms if loop_out else 0
+            empty_counts = dict(dispatcher_ref.empty_result_counts) if dispatcher_ref else {}
+            redacted_fps = (
+                frozenset(dispatcher_ref.redacted_files) if dispatcher_ref else frozenset()
+            )
             emit(
                 "sessions",
                 finding_id=finding.finding_id,
@@ -283,6 +297,8 @@ class BoundedCriticAgent:
                 rejected,
                 readonly_ms,
                 llm_ms,
+                empty_result_counts=empty_counts,
+                redacted_files=redacted_fps,
             )
 
         locator_active = self._locator_active()
@@ -382,7 +398,9 @@ class BoundedCriticAgent:
                     status=cached.data.critic_response.status,
                 )
                 verify_ns += time.monotonic_ns() - t_vf
-                had_rej = bool(cached.data.had_hallucination_rejection or not ver_res.passed)
+                had_rej = bool(
+                    cached.data.had_hallucination_rejection or ver_res.hallucination_rejected
+                )
                 if ver_res.passed and not stub_failures:
                     return finish(
                         verdict=AuditVerdict(
@@ -424,8 +442,12 @@ class BoundedCriticAgent:
 
         # 2. Delegate multi-step tool loop to immutable BoundedAgentLoop[CriticResponse]
         dispatcher = ToolDispatcher(
-            sandbox, redact_text=self.gateway.redact_text, deduplicate=False
+            sandbox,
+            redact_text=self.gateway.redact_text,
+            redact_file_text=lambda s, fp: self.gateway.redact_text(s, file_path=fp),
+            deduplicate=False,
         )
+        dispatcher_ref = dispatcher
         fast_locator = (
             FastCodeLocator(
                 self.gateway,
@@ -533,7 +555,7 @@ class BoundedCriticAgent:
                 candidate.remediation_suggestion,
                 status=candidate.status,
             )
-            if not ver_res.passed:
+            if not ver_res.passed and ver_res.hallucination_rejected:
                 citation_rejected_once = True
 
             if ver_res.passed and not stub_failures:
@@ -559,11 +581,23 @@ class BoundedCriticAgent:
                     ),
                 )
 
-            repair_msg = (
-                "Revise your citations using ONLY exact paths, 1-based line ranges, "
-                "and raw source symbols/quotes (without L0001: prefixes) from authorized "
-                "source files you observed, or downgrade status."
-            )
+            if ver_res.hollow_redacted and not ver_res.hallucination_rejected:
+                repair_msg = (
+                    "Your cited quote became hollow after redaction (< 8 effective chars left "
+                    "besides [REDACTED]). Cite a broader unredacted surrounding line or multi-line "
+                    "context from authorized files, or downgrade status to NEEDS_REVIEW_UNVERIFIED."
+                )
+            else:
+                repair_msg = (
+                    "Revise your citations using ONLY exact paths, 1-based line ranges, "
+                    "and raw source symbols/quotes (without L0001: prefixes) from authorized "
+                    "source files you observed, or downgrade status."
+                )
+                if ver_res.hollow_redacted:
+                    repair_msg += (
+                        " For redacted lines, cite broader unredacted surrounding context "
+                        "(>= 8 effective chars outside [REDACTED])."
+                    )
             if stub_failures:
                 repair_msg += (
                     " Also replace any placeholder text in falsification_summary and "

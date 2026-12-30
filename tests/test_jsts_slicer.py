@@ -71,7 +71,8 @@ def test_jsts_slicer_extracts_cross_file_blocks_and_handles_unbalanced_fallback(
         assert "src/route.ts" in staging.model_accessible_files
         assert "src/execHelper.ts" in staging.model_accessible_files
         assert ".env" not in staging.model_accessible_files
-        assert "src/secrets.ts" not in staging.model_accessible_files
+        # model_access_v3 allows ordinary .ts business source files (relying on redaction_v4).
+        assert "src/secrets.ts" in staging.model_accessible_files
 
         finding = NormalizedFinding(
             finding_id="1122334455667788",
@@ -172,18 +173,17 @@ def test_jsts_readonly_tools_resolve_esm_ts_imports_and_block_sensitive_files(
         assert const_data["ok"] is True
         assert "ALLOWED_CMDS" in const_data["definitions"][0]["content"]
 
-        # Sensitive JS/TS file (`src/secrets.ts`) and `.env` are DENIED_POLICY
-        for blocked in (".env", "src/secrets.ts"):
-            out_deny = dispatcher.execute_readonly(
-                step_index=3,
-                tool_call_id=f"deny_{blocked}",
-                tool_name="read_file_lines",
-                arguments={"file_path": blocked, "start_line": 1, "end_line": 5},
-            )
-            deny_data = json.loads(out_deny.observation_json)
-            assert deny_data["ok"] is False
-            assert deny_data["status_code"] == "DENIED_POLICY"
-            assert "NeverRead" not in out_deny.observation_json
+        # Sensitive hidden file (`.env`) is DENIED_POLICY; ordinary `.ts` relies on redaction_v4
+        out_deny = dispatcher.execute_readonly(
+            step_index=3,
+            tool_call_id="deny_env",
+            tool_name="read_file_lines",
+            arguments={"file_path": ".env", "start_line": 1, "end_line": 5},
+        )
+        deny_data = json.loads(out_deny.observation_json)
+        assert deny_data["ok"] is False
+        assert deny_data["status_code"] == "DENIED_POLICY"
+        assert "NeverRead" not in out_deny.observation_json
 
         # EvidenceVerifier verifies JS/TS citations and rejects unauthorized files
         from yasasa.models import EvidenceCitation
@@ -210,10 +210,10 @@ def test_jsts_readonly_tools_resolve_esm_ts_imports_and_block_sensitive_files(
         bad_res = verifier.verify(
             [
                 EvidenceCitation(
-                    file_path="src/secrets.ts",
+                    file_path=".env",
                     start_line=1,
                     end_line=1,
-                    symbol_or_quote="export const K",
+                    symbol_or_quote="API_KEY",
                     reason="Unauthorized sensitive file",
                 )
             ],
