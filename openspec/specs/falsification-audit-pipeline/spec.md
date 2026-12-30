@@ -72,7 +72,7 @@
 - **THEN** 尾步 MUST 依 `BoundedAgentLoop` 尾步契约（`max_steps > 1` 且非修复轮时注入或合并审计专属防占位提示）强制指定 `submit_verdict`（兼容合法 JSON 文本收敛）；固定映射 `MAX_STEPS_EXCEEDED`/`VERIFIER_FAILED` → `NEEDS_REVIEW_UNVERIFIED`、`BUDGET_EXCEEDED` → `BUDGET_SKIPPED`、`PROTOCOL_ERROR`/`GATEWAY_ERROR` → `LLM_ERROR`，严禁死循环或放行 `HIGH_CONFIDENCE`
 
 ### Requirement: 确定性源码证据验真（防幻觉护栏）
-系统 MUST 在 `VERIFY_EVIDENCE` 使用 `dir_fd + O_NOFOLLOW + 262_144` 安全读（`VERIFIER_VERSION = "verifier_v2"`）校验 `model_accessible_files` 白名单内引用（±2 行容差，`EvidenceCitation.verified` 默认 `false`，验真仅证明引用可定位、漏洞成立性仍须人工复核）；并在 `agent` 与 `single_shot` 双模式（及缓存复验）按 `status` 执行轻量防占位拦截（不污染 `hallucination_rejected`，`RedactionError` 全链路 Fail-Closed）。
+系统 MUST 在 `VERIFY_EVIDENCE` 使用 `dir_fd + O_NOFOLLOW + 262_144` 安全读（`VERIFIER_VERSION = "verifier_v2"`）校验 `model_accessible_files` 白名单内引用（±2 行容差，`EvidenceCitation.verified` 默认 `false`），按 `status` 执行轻量防占位拦截。验真器 MUST 优先匹配原始窗口，未命中且发生脱敏变化时在 `Redactor.text()` 脱敏窗口重试；仅在引文含 `[REDACTED]` 且剥离后有效字符 `< 8` 时判为空洞证据（`hollow_redacted=True`）降级 `NEEDS_REVIEW_UNVERIFIED`。失败信息 MUST 脱敏引用文本且 `RedactionError` 穿透中止。
 
 #### Scenario: 验真通过 Agent 工具新发现的同仓授权文件引用
 - **WHEN** Agent 通过 `read_symbol_definition` 查到 `model_accessible_files` 中的 `custom_runtime.py` 第 4 行并写入 `evidence`，且摘要与修复建议均不含占位词（含 `FALSE_POSITIVE` 合法简短说明或 `"N/A"` 修复栏、或含 `"parameterized SQL placeholders (?)"` 的防御建议）
@@ -93,6 +93,22 @@
 #### Scenario: 重审修正引用或最终未通过
 - **WHEN** 条目曾拒绝引用且最终验真已结束
 - **THEN** 条目 `verification_status` MUST 按最终结果记录 `PASSED` 或 `FAILED`，保留历史引用拒绝标记及计数，未执行验真时使用 `NOT_APPLICABLE`
+
+#### Scenario: 脱敏视图兼容多行与单行引用
+- **WHEN** 源文件含 `db_password = "supersecretvalue"` 且模型依据工具输出引用 `db_password = "[REDACTED]"`（或跨越该行的多行引文）
+- **THEN** 验真器在原始窗口未命中后自动对窗口应用 `Redactor.text()` 重试并成功匹配；因剥离 `[REDACTED]` 后剩余有效字符 `dbpassword` 共 10 个（`>= 8`），MUST 判定 `passed=True`、`hollow_redacted=False`
+
+#### Scenario: 含 [REDACTED] 且剥离后不足 8 个有效字符强制降级
+- **WHEN** 模型引用 `secret = "[REDACTED]"`（剥离 `[REDACTED]` 后仅剩 `secret` 共 6 个有效字符）或纯 `"[REDACTED]"`
+- **THEN** 验真器 MUST 返回 `passed=False`、`hollow_redacted=True`、`hallucination_rejected=False`（不误计为幻觉），失败理由明确说明脱敏后证据空洞，流水线降级为 `NEEDS_REVIEW_UNVERIFIED`
+
+#### Scenario: 合法未脱敏短代码行不被误杀
+- **WHEN** 模型引用未脱敏真实代码 `return`、`x = y` 或 `auth()`
+- **THEN** 验真器在原始窗口命中且引文不含 `[REDACTED]`，MUST 判定 `passed=True`、`hollow_redacted=False`
+
+#### Scenario: 失败反馈不泄漏未脱敏原文且 RedactionError 穿透中止
+- **WHEN** 验真失败的引用文本包含模拟凭据，或 `redact_text` 抛出 `RedactionError`
+- **THEN** 失败原因中的引用文本 MUST 经脱敏；`RedactionError` MUST 立即穿透中止不得被吞并
 
 ### Requirement: 防御性输出合规约束
 系统 MUST 确保最终输出仅包含静态数据流分析、可达性前置条件、2 分钟核对清单与防御性代码修复建议，不得生成可直接投递的攻击载荷（Exploit / Payload）或自动化利用脚本。
