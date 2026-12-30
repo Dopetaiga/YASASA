@@ -240,7 +240,11 @@ class TieredModelGateway:
             for k, v in msg.items():
                 if isinstance(v, str):
                     cleaned[k] = (
-                        self._redact.json_text(v, track_stats=False)
+                        self._redact.json_text(
+                            v,
+                            track_stats=False,
+                            allow_payload_file_path=True,
+                        )
                         if k == "content" and is_tool
                         else self._redact.text(v)
                     )

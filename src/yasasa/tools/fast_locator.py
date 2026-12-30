@@ -141,6 +141,7 @@ def _re_slice_verified_targets(
     *,
     max_snippets: int,
     redact_text: Any,
+    redact_file_text: Any = None,
 ) -> tuple[list[dict[str, Any]], int, list[str]]:
     """Re-read ground-truth lines from StagingFileSandbox; discard invalid or sensitive targets."""
     snippets: list[dict[str, Any]] = []
@@ -177,7 +178,11 @@ def _re_slice_verified_targets(
         numbered = "\n".join(
             f"L{ln:04d}: {lines[ln - 1]}" for ln in range(target.start_line, clamped_end + 1)
         )
-        clean_code = redact_text(numbered)
+        clean_code = (
+            redact_file_text(numbered, norm_path)
+            if redact_file_text is not None
+            else redact_text(numbered)
+        )
         clean_reason = redact_text(target.reason)
         snippets.append(
             {
@@ -455,6 +460,7 @@ class FastCodeLocator:
             normalized_targets,
             max_snippets=raw_max,
             redact_text=self.gateway.redact_text,
+            redact_file_text=lambda s, fp: self.gateway.redact_text(s, file_path=fp),
         )
 
         # Keep serialized JSON strictly <= MAX_TOOL_OUTPUT_CHARS without ever breaking JSON!

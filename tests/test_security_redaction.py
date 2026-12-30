@@ -595,3 +595,67 @@ def test_redaction_error_is_terminating_no_fallback_or_retry(tmp_path) -> None:
                 [],
             )
         assert calls == 0
+
+
+def test_json_text_blocks_parent_file_path_bleed_and_untrusted_payload_override(tmp_path) -> None:
+    redactor = Redactor(())
+    nested_payload = json.dumps(
+        {
+            "file_path": "app.py",
+            "hits": [
+                {"snippet": "token = header_value"},
+                {"file_path": "config.yaml", "snippet": "token = header_value"},
+                {"file_path": None, "snippet": "token = header_value"},
+            ],
+        }
+    )
+    cleaned_tool = json.loads(
+        redactor.json_text(nested_payload, track_stats=False, allow_payload_file_path=True)
+    )
+    assert cleaned_tool["hits"][0]["snippet"] == "token = header_value"
+    assert cleaned_tool["hits"][1]["snippet"] == "token = [REDACTED]"
+    assert cleaned_tool["hits"][2]["snippet"] == "token = [REDACTED]"
+
+    crafted = json.dumps(
+        {
+            "file_path": "app.py",
+            "content": (
+                "password = unquoted_s3cr3t\n"
+                "Authorization: Basic dXNlcjpwYXNz\n"
+                "db_password: supersecret99"
+            ),
+        }
+    )
+    cleaned_default = json.loads(redactor.json_text(crafted, track_stats=False))
+    assert "unquoted_s3cr3t" not in cleaned_default["content"]
+    assert "dXNlcjpwYXNz" not in cleaned_default["content"]
+    assert "supersecret99" not in cleaned_default["content"]
+
+    settings = Settings(
+        fast=[Endpoint(base_url="http://127.0.0.1:3425/v1", model="m")],
+        cache_path=tmp_path / "cache.db",
+    )
+    with TieredModelGateway(settings, sleep=lambda _: None) as gw:
+        msgs = gw._redact_messages(
+            [
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "tc1",
+                            "type": "function",
+                            "function": {"name": "noop", "arguments": crafted},
+                        }
+                    ],
+                },
+                {"role": "tool", "content": nested_payload},
+            ]
+        )
+    args = json.loads(msgs[0]["tool_calls"][0]["function"]["arguments"])
+    assert "unquoted_s3cr3t" not in args["content"]
+    assert "dXNlcjpwYXNz" not in args["content"]
+    assert "supersecret99" not in args["content"]
+    tool_content = json.loads(msgs[1]["content"])
+    assert tool_content["hits"][0]["snippet"] == "token = header_value"
+    assert tool_content["hits"][1]["snippet"] == "token = [REDACTED]"

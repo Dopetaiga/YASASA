@@ -459,7 +459,9 @@ def test_locator_serializes_expanded_fields_and_counts_fallback(tmp_path, monkey
     with TieredModelGateway(settings, transport=httpx.MockTransport(handler), max_retries=0) as gw:
         redact = gw.redact_text
         monkeypatch.setattr(
-            gw, "redact_text", lambda text: redact(text).replace("EXPAND", '"\\' * 3000)
+            gw,
+            "redact_text",
+            lambda text, **kw: redact(text, **kw).replace("EXPAND", '"\\' * 3000),
         )
         loc = FastCodeLocator(gw, StagingFileSandbox(tmp_path, ["a.py"]))
         result = loc.locate(dict(question="sample"), parent_trust_domain=("http", "localhost", 80))
@@ -669,3 +671,59 @@ def test_locator_clamps_verbose_prose_after_redaction_and_reports_invalid_schema
     assert "targets.0.role:literal_error" in obs_bad["detail"]
     assert "unexpected:extra_forbidden" in obs_bad["detail"]
     assert extra_secret not in res_bad.observation_json
+
+
+def test_locator_reslice_preserves_code_with_file_path_aware_redaction(tmp_path: Path) -> None:
+    repo = tmp_path / "py_repo"
+    (repo / "app").mkdir(parents=True)
+    (repo / "app" / "auth.py").write_text(
+        "def parse(header_value: str) -> str:\n    token = header_value\n    return token\n",
+        encoding="utf-8",
+    )
+    settings = Settings(
+        fast=[Endpoint(base_url="http://127.0.0.1:3425/v1", model="fast-m")],
+        cache_path=tmp_path / "cache.db",
+    )
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+        return _tool_reply(
+            [
+                {
+                    "id": "sub_ok",
+                    "type": "function",
+                    "function": {
+                        "name": "submit_locations",
+                        "arguments": json.dumps(
+                            {
+                                "targets": [
+                                    {
+                                        "path": "app/auth.py",
+                                        "start_line": 1,
+                                        "end_line": 3,
+                                        "role": "context",
+                                        "reason": "Token assignment",
+                                    }
+                                ],
+                                "summary": "Found token assignment",
+                            }
+                        ),
+                    },
+                }
+            ]
+        )
+
+    with (
+        create_staging_view(repo, allowed_extensions=frozenset({".py"})) as staging,
+        TieredModelGateway(
+            settings, transport=httpx.MockTransport(handler), sleep=lambda _: None
+        ) as gw,
+    ):
+        sandbox = StagingFileSandbox(staging.staging_dir, staging.model_accessible_files)
+        res = FastCodeLocator(gw, sandbox, max_steps=1).locate(
+            {"question": "Locate token assignment"},
+            parent_trust_domain=("http", "127.0.0.1", 3425),
+        )
+
+    assert res.ok is True
+    payload = json.loads(res.observation_json)
+    assert "token = header_value" in payload["snippets"][0]["code"]

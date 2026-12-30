@@ -740,6 +740,7 @@ class Redactor:
         file_path: str | None = None,
         track_stats: bool = True,
         secret_list_key: str | None = None,
+        allow_payload_file_path: bool = False,
     ) -> object:
         if isinstance(value, str):
             return self.text(value, file_path=file_path, track_stats=track_stats)
@@ -756,14 +757,29 @@ class Redactor:
                                 self._redacted_files.add(file_path)
                     else:
                         out_list.append(
-                            self._clean(item, file_path=file_path, track_stats=track_stats)
+                            self._clean(
+                                item,
+                                file_path=file_path,
+                                track_stats=track_stats,
+                                allow_payload_file_path=allow_payload_file_path,
+                            )
                         )
                 return out_list
             return [
-                self._clean(item, file_path=file_path, track_stats=track_stats) for item in value
+                self._clean(
+                    item,
+                    file_path=file_path,
+                    track_stats=track_stats,
+                    allow_payload_file_path=allow_payload_file_path,
+                )
+                for item in value
             ]
         if isinstance(value, dict):
-            next_fp = _validated_code_file_path(value.get("file_path")) or file_path
+            next_fp = (
+                _validated_code_file_path(value["file_path"])
+                if allow_payload_file_path and "file_path" in value
+                else file_path
+            )
             cleaned: dict[str, object] = {}
             for k, v in value.items():
                 key_str = str(k)
@@ -787,12 +803,18 @@ class Redactor:
                         file_path=next_fp,
                         track_stats=track_stats,
                         secret_list_key=key_str,
+                        allow_payload_file_path=allow_payload_file_path,
                     )
                 else:
                     child_fp = next_fp if key_str in {"content", "snippet"} else file_path
                     if isinstance(v, (dict, list)):
                         child_fp = next_fp
-                    cleaned[clean_key] = self._clean(v, file_path=child_fp, track_stats=track_stats)
+                    cleaned[clean_key] = self._clean(
+                        v,
+                        file_path=child_fp,
+                        track_stats=track_stats,
+                        allow_payload_file_path=allow_payload_file_path,
+                    )
             return cleaned
         return value
 
@@ -802,13 +824,19 @@ class Redactor:
         *,
         file_path: str | None = None,
         track_stats: bool = True,
+        allow_payload_file_path: bool = False,
     ) -> str:
         # Decode escapes before looking for secrets, and preserve JSON quoting.
         try:
             decoded = json.loads(value)
         except (ValueError, RecursionError):
             return self.text(value, file_path=file_path, track_stats=track_stats)
-        clean = self._clean(decoded, file_path=file_path, track_stats=track_stats)
+        clean = self._clean(
+            decoded,
+            file_path=file_path,
+            track_stats=track_stats,
+            allow_payload_file_path=allow_payload_file_path,
+        )
         if clean == decoded:
             return value
         return json.dumps(clean, ensure_ascii=False, separators=(",", ":"))
