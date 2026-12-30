@@ -360,3 +360,184 @@ def test_read_symbol_definition_outline_qualified_mode_and_resource_limit(tmp_pa
         obs_three = json.loads(out_three.observation_json)
         assert len(obs_three["definitions"]) == 3
         assert "RESOURCE_LIMIT" not in out_three.reasons
+
+
+def test_outline_redacts_before_slicing_secrets_crossing_boundary(tmp_path: Path) -> None:
+    from yasasa.security import Redactor
+
+    doc_secret = "MY_CUSTOM_LONG_SECRET_DOC_TOKEN_9876543210"
+    arg_secret = "MY_CUSTOM_LONG_SECRET_ARG_TOKEN_1234567890"
+    doc_pad = "d" * 110
+    arg_pad = "a" * 68
+    repo = tmp_path / "repo"
+    (repo / "app").mkdir(parents=True)
+    body_lines = "\n".join(f"        step_{i} = {i}" for i in range(45))
+    (repo / "app" / "svc.py").write_text(
+        "class SecretSvc:\n"
+        f'    """{doc_pad} {doc_secret} trailing"""\n'
+        f'    def connect(self, {arg_pad}="{arg_secret}"):\n'
+        f"{body_lines}\n"
+        "        return True\n",
+        encoding="utf-8",
+    )
+    redactor = Redactor((), extra_secrets=(doc_secret, arg_secret))
+    with create_staging_view(repo) as staging:
+        sandbox = StagingFileSandbox(staging.staging_dir, staging.model_accessible_files)
+        dispatcher = ToolDispatcher(
+            sandbox,
+            redact_text=redactor.text,
+            redact_file_text=lambda s, fp: redactor.text(s, file_path=fp),
+            deduplicate=False,
+        )
+        out = dispatcher.execute_readonly(
+            step_index=1,
+            tool_call_id="r1",
+            tool_name="read_symbol_definition",
+            arguments={"symbol": "SecretSvc", "file_path": "app/svc.py"},
+        )
+        obs = json.loads(out.observation_json)
+        content = obs["definitions"][0]["content"]
+        assert obs["definitions"][0]["view_mode"] == "outline"
+        assert content.count("[REDACTED]") >= 2
+        assert doc_secret[:10] not in out.observation_json
+        assert arg_secret[:10] not in out.observation_json
+        assert "[REDAC" not in content.replace("[REDACTED]", "")
+
+
+def test_qualified_lookup_does_not_starve_jsts_or_python_imports(tmp_path: Path) -> None:
+    # 1. JS/TS dotted lookup with tight max_scan_files=3 resolves ./mod_05 directly
+    ts_repo = tmp_path / "ts_repo"
+    ts_repo.mkdir()
+    for i in range(10):
+        (ts_repo / f"mod_{i:02d}.ts").write_text(
+            f"export function helper_{i}(x: string) {{ return x + '{i}'; }}\n",
+            encoding="utf-8",
+        )
+    (ts_repo / "entry.ts").write_text(
+        "import { helper_5 } from './mod_05';\nexport const run = (v: string) => helper_5(v);\n",
+        encoding="utf-8",
+    )
+    with create_staging_view(ts_repo, allowed_extensions=(".ts",)) as staging:
+        sandbox = StagingFileSandbox(
+            staging.staging_dir, staging.model_accessible_files, max_scan_files=3
+        )
+        disp = ToolDispatcher(sandbox, deduplicate=False)
+        out = disp.execute_readonly(
+            step_index=1,
+            tool_call_id="ts1",
+            tool_name="read_symbol_definition",
+            arguments={"symbol": "Svc.helper_5", "file_path": "entry.ts"},
+        )
+        obs = json.loads(out.observation_json)
+        assert obs["ok"] is True
+        assert obs["definitions"][0]["file_path"] == "mod_05.ts"
+        assert "helper_5" in obs["definitions"][0]["content"]
+
+    # 2. Python mod.helper with tight max_scan_files=3 reuses cached import_cands (not starved)
+    py_repo = tmp_path / "py_repo"
+    py_repo.mkdir()
+    for i in range(10):
+        (py_repo / f"a_fill_{i:02d}.py").write_text(f"def other_{i}():\n    return {i}\n")
+    (py_repo / "zmod.py").write_text("def helper(v):\n    return v\n")
+    (py_repo / "caller.py").write_text("import zmod\n\ndef run(x):\n    return zmod.helper(x)\n")
+    with create_staging_view(py_repo, allowed_extensions=(".py",)) as staging:
+        sandbox = StagingFileSandbox(
+            staging.staging_dir, staging.model_accessible_files, max_scan_files=3
+        )
+        disp = ToolDispatcher(sandbox, deduplicate=False)
+        out_py = disp.execute_readonly(
+            step_index=1,
+            tool_call_id="py1",
+            tool_name="read_symbol_definition",
+            arguments={"symbol": "zmod.helper", "file_path": "caller.py"},
+        )
+        obs_py = json.loads(out_py.observation_json)
+        assert obs_py["ok"] is True
+        assert obs_py["definitions"][0]["file_path"] == "zmod.py"
+        assert "def helper" in obs_py["definitions"][0]["content"]
+
+    # 3. Python self.helper skips qonly repo scan completely
+    self_repo = tmp_path / "self_repo"
+    self_repo.mkdir()
+    for i in range(5):
+        (self_repo / f"a_noise_{i}.py").write_text("x = 1\n")
+    (self_repo / "cls.py").write_text(
+        "class Foo:\n    def helper(self):\n        return 1\n"
+        "    def run(self):\n        return self.helper()\n"
+    )
+    with create_staging_view(self_repo, allowed_extensions=(".py",)) as staging:
+        sandbox = StagingFileSandbox(
+            staging.staging_dir, staging.model_accessible_files, max_scan_files=1
+        )
+        disp = ToolDispatcher(sandbox, deduplicate=False)
+        out_self = disp.execute_readonly(
+            step_index=1,
+            tool_call_id="py2",
+            tool_name="read_symbol_definition",
+            arguments={"symbol": "self.helper", "file_path": "cls.py"},
+        )
+        obs_self = json.loads(out_self.observation_json)
+        assert obs_self["ok"] is True
+        assert obs_self["definitions"][0]["file_path"] == "cls.py"
+        assert "def helper" in obs_self["definitions"][0]["content"]
+
+
+def test_char_limit_and_envelope_limit_refresh_truncation_hints(tmp_path: Path) -> None:
+    import re
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    # 160-line function with ~80-char lines triggers CHAR_LIMIT well before line 120
+    body = "\n".join(f"    val_{i:03d} = '{'x' * 65}'" for i in range(1, 161))
+    (repo / "big_fn.py").write_text(f"def huge():\n{body}\n    return val_160\n")
+
+    # Two 30-method classes sharing name BigService trigger ENVELOPE_LIMIT across outline defs
+    for name in ("svc_a.py", "svc_b.py"):
+        methods = "\n".join(
+            f"    def operation_with_long_name_{i:02d}(self, param_alpha_{i}: str) -> str:\n"
+            f"        return param_alpha_{i}\n"
+            for i in range(30)
+        )
+        (repo / name).write_text(f"class BigService:\n{methods}\n")
+
+    with create_staging_view(repo) as staging:
+        sandbox = StagingFileSandbox(staging.staging_dir, staging.model_accessible_files)
+        disp = ToolDispatcher(sandbox, deduplicate=False)
+
+        # 1. CHAR_LIMIT body truncation refreshes next_start_line to last retained line (never 121!)
+        out_fn = disp.execute_readonly(
+            step_index=1,
+            tool_call_id="h1",
+            tool_name="read_symbol_definition",
+            arguments={"symbol": "huge", "file_path": "big_fn.py", "mode": "body"},
+        )
+        obs_fn = json.loads(out_fn.observation_json)
+        assert len(out_fn.observation_json) <= 4_000
+        d_fn = obs_fn["definitions"][0]
+        assert d_fn["truncated"] is True
+        assert "CHAR_LIMIT" in out_fn.reasons
+        line_nums = [int(m.group(1)) for m in re.finditer(r"^L(\d+):", d_fn["content"], re.M)]
+        assert line_nums
+        last_ln = line_nums[-1]
+        assert last_ln < 120
+        assert d_fn["next_start_line"] in {last_ln, last_ln + 1}
+        assert f"start_line={d_fn['next_start_line']}" in d_fn["truncation_hint"]
+
+        # 2. ENVELOPE_LIMIT outline truncation refreshes truncation_hint on truncated outline items
+        out_cls = disp.execute_readonly(
+            step_index=2,
+            tool_call_id="h2",
+            tool_name="read_symbol_definition",
+            arguments={"symbol": "BigService"},
+        )
+        obs_cls = json.loads(out_cls.observation_json)
+        assert len(out_cls.observation_json) <= 4_000
+        assert "ENVELOPE_LIMIT" in out_cls.reasons or "CHAR_LIMIT" in out_cls.reasons
+        truncated_items = [d for d in obs_cls["definitions"] if d.get("truncated")]
+        assert truncated_items
+        for item in truncated_items:
+            assert item["truncation_hint"] is not None
+            assert (
+                "mode='outline'" in item["truncation_hint"]
+                or "read_file_lines(" in item["truncation_hint"]
+            )

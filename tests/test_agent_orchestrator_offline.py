@@ -899,3 +899,87 @@ def test_agent_map_disproved_streak_does_not_early_stop_with_open_instrumented(
         )
     finally:
         staging.cleanup()
+
+
+def test_remaining_investigation_slots_counts_remaining_after_current(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from yasasa.pipeline import agent_orchestrator
+    from yasasa.pipeline.hypothesis_planner import PlannerOutcome
+
+    repo = tmp_path / "repo"
+    (repo / "app").mkdir(parents=True)
+    for i in range(3):
+        (repo / "app" / f"f{i}.py").write_text("x = 1\n", encoding="utf-8")
+    staging = create_staging_view(repo, excluded_dirs=(), allowed_extensions=(".py",))
+    try:
+        sandbox = StagingFileSandbox(staging.staging_dir, staging.model_accessible_files)
+        store = CaseboardStore(run_id="r_slots", accessible_files=staging.model_accessible_files)
+        for i in range(3):
+            store.add_initial_hypothesis(
+                title=f"Slot {i}",
+                vuln_class="CWE-78",
+                origin="yasa",
+                planner_tier="high",
+                priority=90 - i,
+                attacker_premise="p",
+                expected_failure="e",
+                seed_files=[f"app/f{i}.py"],
+                seed_anchors=[AnchorRef(file_path=f"app/f{i}.py", line_start=1, line_end=1)],
+            )
+        seen_slots: list[int | None] = []
+
+        def _fake_plan(_self: object, **_kw: object) -> PlannerOutcome:
+            return PlannerOutcome(enqueued=(), unselected=())
+
+        def _fake_inv(
+            _self: object,
+            *,
+            hypothesis: object,
+            remaining_investigations: int | None = None,
+            **_kw: object,
+        ) -> HypothesisInvestigationResult:
+            seen_slots.append(remaining_investigations)
+            return HypothesisInvestigationResult(
+                hypothesis_id=hypothesis.id,  # type: ignore[attr-defined]
+                status="NEEDS_REVIEW",
+                verdict_summary="ok",
+            )
+
+        monkeypatch.setattr(agent_orchestrator.HypothesisPlanner, "plan", _fake_plan)
+        monkeypatch.setattr(agent_orchestrator.HypothesisInvestigator, "investigate", _fake_inv)
+
+        settings = Settings(
+            audit_profile="agent",
+            strong=[Endpoint(base_url="http://127.0.0.1:9001/v1", model="strong-m")],  # type: ignore[arg-type]
+            cache_path=tmp_path / "slots.db",
+            max_llm_calls=40,
+            max_total_tokens=100_000,
+        )
+        from dataclasses import replace
+
+        base_quota = QuotaAllocation.compute(
+            total_tokens=100_000, total_calls=40, enable_falsifier=False
+        )
+        tight_quota = replace(base_quota, max_investigations=2)
+        with TieredModelGateway(
+            settings,
+            target=repo,
+            transport=httpx.MockTransport(lambda _r: httpx.Response(200)),
+            sleep=lambda _: None,
+        ) as gw:
+            run_agent_investigation_stages(
+                settings=settings,
+                store=store,
+                gateway=gw,
+                sandbox=sandbox,
+                verifier=EvidenceVerifier(),
+                repo_fingerprint=staging.repo_fingerprint,
+                rule_bundle_hash="a" * 64,
+                findings=(),
+                signals=(),
+                quota=tight_quota,
+            )
+        assert seen_slots == [1, 0]
+    finally:
+        staging.cleanup()

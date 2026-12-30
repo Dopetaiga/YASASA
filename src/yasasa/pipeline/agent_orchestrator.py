@@ -295,7 +295,7 @@ def run_agent_investigation_stages(
                 rule_bundle_hash=rule_bundle_hash,
                 hyp_budget=hyp_budget,
                 investigate_budget=investigate_budget,
-                remaining_investigations=max(0, quota.max_investigations - investigated_count),
+                remaining_investigations=max(0, quota.max_investigations - investigated_count - 1),
             )
             investigated_count += 1
             store.update_hypothesis(
