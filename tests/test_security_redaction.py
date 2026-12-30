@@ -659,3 +659,32 @@ def test_json_text_blocks_parent_file_path_bleed_and_untrusted_payload_override(
     tool_content = json.loads(msgs[1]["content"])
     assert tool_content["hits"][0]["snippet"] == "token = header_value"
     assert tool_content["hits"][1]["snippet"] == "token = [REDACTED]"
+
+
+def test_json_text_preserves_locator_path_code_and_blocks_file_path_priority() -> None:
+    redactor = Redactor(())
+    locator_payload = json.dumps(
+        {
+            "ok": True,
+            "summary": "token = prose_value",
+            "snippets": [
+                {
+                    "path": "oauth_proxy/proxy.py",
+                    "reason": "token = prose_value",
+                    "code": "L0001: refresh_token=upstream_refresh_token",
+                },
+                {
+                    "file_path": "config.yaml",
+                    "path": "app.py",
+                    "code": "token = header_value",
+                },
+            ],
+        }
+    )
+    cleaned = json.loads(
+        redactor.json_text(locator_payload, track_stats=False, allow_payload_file_path=True)
+    )
+    assert cleaned["summary"] == "token = [REDACTED]"
+    assert cleaned["snippets"][0]["reason"] == "token = [REDACTED]"
+    assert cleaned["snippets"][0]["code"] == "L0001: refresh_token=upstream_refresh_token"
+    assert cleaned["snippets"][1]["code"] == "token = [REDACTED]"

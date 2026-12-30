@@ -775,11 +775,12 @@ class Redactor:
                 for item in value
             ]
         if isinstance(value, dict):
-            next_fp = (
-                _validated_code_file_path(value["file_path"])
-                if allow_payload_file_path and "file_path" in value
-                else file_path
-            )
+            if allow_payload_file_path and "file_path" in value:
+                next_fp = _validated_code_file_path(value["file_path"])
+            elif allow_payload_file_path and "path" in value:
+                next_fp = _validated_code_file_path(value["path"])
+            else:
+                next_fp = file_path
             cleaned: dict[str, object] = {}
             for k, v in value.items():
                 key_str = str(k)
@@ -806,7 +807,7 @@ class Redactor:
                         allow_payload_file_path=allow_payload_file_path,
                     )
                 else:
-                    child_fp = next_fp if key_str in {"content", "snippet"} else file_path
+                    child_fp = next_fp if key_str in {"content", "snippet", "code"} else file_path
                     if isinstance(v, (dict, list)):
                         child_fp = next_fp
                     cleaned[clean_key] = self._clean(

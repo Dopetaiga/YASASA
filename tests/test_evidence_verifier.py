@@ -341,6 +341,64 @@ def test_verifier_redacts_failure_quotes_and_propagates_redaction_error(tmp_path
         )
 
 
+def test_verifier_matches_strict_json_redacted_verdict_quote(tmp_path: Path) -> None:
+    from yasasa.security.redaction import Redactor
+
+    (tmp_path / "oauth_proxy").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "oauth_proxy" / "proxy.py").write_text(
+        "async def refresh():\n"
+        "    return await client.refresh_token(\n"
+        "        refresh_token=upstream_refresh_token,\n"
+        "    )\n"
+        "    token=raw_value\n",
+        encoding="utf-8",
+    )
+    redactor = Redactor(())
+    raw_quote = "return await client.refresh_token(\n        refresh_token=upstream_refresh_token,"
+    # submit_verdict is redacted with file_path=None by gateway.redact_json_text()
+    strict_quote = redactor.text(raw_quote)
+    assert "[REDACTED]" in strict_quote
+    # File-aware redaction preserves the variable reference
+    assert "[REDACTED]" not in redactor.text(raw_quote, file_path="oauth_proxy/proxy.py")
+
+    verifier = EvidenceVerifier(line_tolerance=2)
+    res = verifier.verify(
+        [
+            EvidenceCitation(
+                file_path="oauth_proxy/proxy.py",
+                start_line=2,
+                end_line=3,
+                symbol_or_quote=strict_quote,
+                reason="Strict redacted verdict quote matches strict window",
+            )
+        ],
+        root_dir=tmp_path,
+        allowed_files={"oauth_proxy/proxy.py"},
+        redact_text=redactor.text,
+        redact_file_text=lambda s, fp: redactor.text(s, file_path=fp),
+    )
+    assert res.passed is True
+    assert res.hollow_redacted is False
+
+    hollow = verifier.verify(
+        [
+            EvidenceCitation(
+                file_path="oauth_proxy/proxy.py",
+                start_line=5,
+                end_line=5,
+                symbol_or_quote="token=[REDACTED]",
+                reason="Hollow redacted quote must still fail",
+            )
+        ],
+        root_dir=tmp_path,
+        allowed_files={"oauth_proxy/proxy.py"},
+        redact_text=redactor.text,
+        redact_file_text=lambda s, fp: redactor.text(s, file_path=fp),
+    )
+    assert hollow.passed is False
+    assert hollow.hollow_redacted is True
+
+
 def test_tool_dispatcher_tracks_empty_result_counts(tmp_path: Path) -> None:
     from yasasa.tools import StagingFileSandbox, ToolDispatcher
 

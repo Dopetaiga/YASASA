@@ -137,6 +137,7 @@ class EvidenceVerifier:
         quote: str,
         *,
         redact_text: Callable[[str], str],
+        fallback_redact_text: Callable[[str], str] | None = None,
     ) -> tuple[bool, bool]:
         """Return (matched, hollow_redacted). Tries raw window first, then redacted window."""
         target = quote.strip()
@@ -166,6 +167,20 @@ class EvidenceVerifier:
             if _is_hollow_redacted_quote(target):
                 return False, True
             return True, False
+
+        # Fallback: structured verdict JSON (submit_verdict) is redacted with file_path=None
+        # to stay Fail-Closed, so a valid code quote can carry [REDACTED] on token-named vars
+        # even when the file-aware window leaves them untouched.
+        if fallback_redact_text is not None:
+            strict_window = fallback_redact_text(raw_window)
+            if (
+                strict_window != raw_window
+                and strict_window != redacted_window
+                and _contains(strict_window)
+            ):
+                if _is_hollow_redacted_quote(target):
+                    return False, True
+                return True, False
 
         return False, False
 
@@ -244,6 +259,7 @@ class EvidenceVerifier:
                 citation.end_line,
                 citation.symbol_or_quote,
                 redact_text=window_redact,
+                fallback_redact_text=active_redact if redact_file_text is not None else None,
             )
             if is_hollow:
                 hollow_redacted = True
