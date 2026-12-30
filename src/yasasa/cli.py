@@ -321,6 +321,17 @@ def execute_audit(
         f"Tokens={total_tokens} ({report.telemetry.usage_status}) | "
         f"CacheHits={report.telemetry.cache_hits}",
     ]
+    if (
+        settings.audit_profile == "agent"
+        and not offline
+        and (settings.max_llm_calls < 60 or settings.max_total_tokens < 500_000)
+    ):
+        summary_lines.append(
+            "WARN [agent-budget] Low budget for --audit-profile agent "
+            f"(calls={settings.max_llm_calls}, tokens={settings.max_total_tokens}). "
+            "Typical agent runs use >= 120 calls / >= 1,000,000 tokens "
+            "(and max_output_tokens >= 8192 for reasoning models)."
+        )
     overlay_summary = pipeline.last_overlay_summary
     if overlay_summary is not None and overlay_summary.status != "OFF":
         if overlay_summary.status in {"APPLIED", "CACHE_HIT"}:

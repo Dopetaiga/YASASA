@@ -7,7 +7,7 @@ from collections.abc import Sequence
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from ..caseboard.schemas import HypothesisRecord
+from ..caseboard.schemas import MAX_VERDICT_SUMMARY_CHARS, HypothesisRecord, clamp_redacted_text
 from ..gateway import ModelGatewayError, SchemaValidationFailedError, TieredModelGateway
 from ..gateway.errors import BudgetExceededError
 from ..security import RedactionError, redact_log_text
@@ -124,7 +124,9 @@ def run_falsifier_pass(
                         **{f: getattr(res, f) for f in res.__dataclass_fields__},
                         "status": "NEEDS_REVIEW",
                         "confidence": resp.data.confidence,
-                        "verdict_summary": f"[FALSIFIER] {resp.data.reason}"[:600],
+                        "verdict_summary": clamp_redacted_text(
+                            f"[FALSIFIER] {resp.data.reason}", MAX_VERDICT_SUMMARY_CHARS
+                        ),
                         "error_reason": "FALSIFIER_DISPUTED",
                         "tokens_used": res.tokens_used + resp.total_tokens,
                         "llm_calls_used": res.llm_calls_used + 1,

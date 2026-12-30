@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from ..caseboard.schemas import (
+    MAX_VERDICT_SUMMARY_CHARS,
     CaseboardReport,
     HypothesisRecord,
 )
@@ -84,7 +85,7 @@ def map_active_results_to_audit_entries(
             finding_id=hyp.id,
             status=v_status,
             confidence=res.confidence if res.confidence is not None else 0.5,
-            falsification_summary=(res.verdict_summary or hyp.title)[:600],
+            falsification_summary=(res.verdict_summary or hyp.title)[:MAX_VERDICT_SUMMARY_CHARS],
             remediation_suggestion=(
                 res.remediation_suggestion
                 or "Review the anchored boundary and enforce explicit validation or allowlisting."

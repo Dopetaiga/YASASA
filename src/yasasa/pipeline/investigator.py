@@ -21,6 +21,7 @@ from ..agent import (
 from ..caseboard.digest import digest_sha256, render_caseboard_digest
 from ..caseboard.schemas import (
     MAX_HELPER_SUMMARY_CHARS,
+    MAX_VERDICT_SUMMARY_CHARS,
     AnchorRef,
     HypothesisRecord,
     PlannerTier,
@@ -60,7 +61,7 @@ class HypothesisVerdictSubmission(BaseModel):
 
     status: Literal["CONFIRMED", "NEEDS_REVIEW", "DISPROVED"]
     confidence: float = Field(ge=0.0, le=1.0)
-    verdict_summary: str = Field(min_length=1, max_length=600)
+    verdict_summary: str = Field(min_length=1, max_length=MAX_VERDICT_SUMMARY_CHARS)
     remediation_suggestion: str = Field(min_length=1, max_length=600)
     evidence: list[CriticCitationPayload] = Field(default_factory=list)
     checklist: list[ChecklistItem] = Field(default_factory=list)
@@ -213,7 +214,8 @@ def _submit_hypothesis_verdict_schema() -> dict[str, Any]:
         "function": {
             "name": TERMINAL_HYPOTHESIS_TOOL,
             "description": (
-                "Submit the final defensive verdict for the active hypothesis. "
+                "Submit the final defensive verdict for the active hypothesis "
+                f"(keep verdict_summary <= {MAX_VERDICT_SUMMARY_CHARS} chars). "
                 "Must NOT be called in the same turn as read-only or state-write tools."
             ),
             "parameters": HypothesisVerdictSubmission.model_json_schema(),
@@ -370,6 +372,8 @@ class HypothesisInvestigator:
         """Investigate one hypothesis under scoped dual-dimension budget isolation."""
         started_ns = time.monotonic_ns()
         verify_ms_val = 0
+        readonly_ms_val = 0
+        llm_ms_val = 0
 
         def _finish(
             result: HypothesisInvestigationResult, term_reason: str | None
@@ -382,6 +386,9 @@ class HypothesisInvestigator:
                 "DROPPED_GLOBAL_BUDGET": "BUDGET_SKIPPED",
             }[result.status]
             total_ms = (time.monotonic_ns() - started_ns) // 1_000_000
+            eff_llm_ms = (
+                llm_ms_val if llm_ms_val > 0 else max(0, total_ms - verify_ms_val - readonly_ms_val)
+            )
             emit(
                 "sessions",
                 finding_id=hypothesis.id,
@@ -392,8 +399,8 @@ class HypothesisInvestigator:
                 hallucination_rejected=result.hallucination_rejected,
                 status=diag_status,
                 verification_status=result.verification_status,
-                llm_ms=max(0, total_ms - verify_ms_val),
-                readonly_ms=0,
+                llm_ms=eff_llm_ms,
+                readonly_ms=readonly_ms_val,
                 verifier_ms=verify_ms_val,
             )
             return result
@@ -433,7 +440,10 @@ class HypothesisInvestigator:
             f"You may call `record_helper_note` to share verified helper verdicts and "
             f"`propose_hypothesis` (only when depth==0) to pivot to a distinct depth=1 clue.\n"
             f"NEVER mix state-write tools with `{TERMINAL_HYPOTHESIS_TOOL}` in the same turn.\n"
-            f"Omit `L0001:` prefixes in `evidence[].symbol_or_quote`.\n\n"
+            f"Omit `L0001:` prefixes in `evidence[].symbol_or_quote`.\n"
+            "Quote verbatim contiguous source lines ONLY — NEVER insert `...` ellipsis "
+            "inside `evidence[].symbol_or_quote`.\n"
+            f"Keep `verdict_summary` <= {MAX_VERDICT_SUMMARY_CHARS} chars.\n\n"
             f"## Shared Caseboard Context\n{digest_text}\n\n"
             f"## Active Hypothesis\n```json\n"
             f"{json.dumps(hyp_summary, ensure_ascii=False, indent=2)}\n```\n"
@@ -495,7 +505,9 @@ class HypothesisInvestigator:
             },
             final_step_prompt_hint=(
                 f"This is the final step. Call `{TERMINAL_HYPOTHESIS_TOOL}` now with your "
-                "substantive defensive conclusion and verified citations (omit L0001: prefixes)."
+                f"substantive defensive conclusion (verdict_summary <= {MAX_VERDICT_SUMMARY_CHARS} "
+                "chars) and verbatim contiguous citations (omit L0001: prefixes and never use "
+                "`...` ellipsis)."
             ),
             max_verifier_repairs=1,
             max_readonly_calls_per_turn=self.max_readonly_calls_per_turn,
@@ -730,6 +742,8 @@ class HypothesisInvestigator:
             )
 
         verify_ms_val = loop_out.verifier_ms
+        readonly_ms_val = loop_out.readonly_ms
+        llm_ms_val = loop_out.llm_ms
         frozen_trace = filter_trace_for_audit_report(loop_out.trace)
         steps_used = loop_out.attempted_turns
         tokens_used = hyp_budget.tokens_used or loop_out.usage.total_tokens

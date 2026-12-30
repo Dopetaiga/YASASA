@@ -26,6 +26,7 @@ from .schemas import (
     MAX_PIVOTS_PER_PARENT,
     MAX_REVIEWED_HELPERS,
     MAX_TRUST_BOUNDARIES,
+    MAX_VERDICT_SUMMARY_CHARS,
     AnchorRef,
     Archetype,
     BudgetProfile,
@@ -600,7 +601,9 @@ class CaseboardStore:
         if drop_reason is not None:
             updates["drop_reason"] = self._redact_text(drop_reason)[:200]
         if verdict_summary is not None:
-            updates["verdict_summary"] = self._redact_text(verdict_summary)[:600]
+            updates["verdict_summary"] = clamp_redacted_text(
+                self._redact_text(verdict_summary), MAX_VERDICT_SUMMARY_CHARS
+            )
         if verified_citations is not None:
             updates["verified_citations"] = list(verified_citations)
         return self._replace_hypothesis(rec.model_copy(update=updates))

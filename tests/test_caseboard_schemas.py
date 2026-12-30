@@ -205,3 +205,23 @@ def test_sanitize_caseboard_clamps_redaction_expansion_without_partial_tokens() 
     encoded = serialize_caseboard(report, extra_secrets=("xy1",))
     assert not contains_unredacted_credential(encoded, ("xy1",))
     assert "[REDAC" not in encoded.replace("[REDACTED]", "")
+
+
+def test_verdict_summary_accepts_1200_rejects_over_2000_and_clamps_to_2000() -> None:
+    from yasasa.caseboard.schemas import MAX_VERDICT_SUMMARY_CHARS, sanitize_caseboard_report
+
+    assert MAX_VERDICT_SUMMARY_CHARS == 2_000
+    long_ok = _hyp(1).model_copy(update={"verdict_summary": "s" * 1_200})
+    assert len(long_ok.verdict_summary or "") == 1_200
+
+    with pytest.raises(ValidationError):
+        HypothesisRecord.model_validate({**_hyp(2).model_dump(), "verdict_summary": "s" * 2_001})
+
+    # Dynamic redaction clamp picks up max_length=2000
+    expand_hyp = _hyp(3).model_copy(update={"verdict_summary": "s" * 1_995 + " xy1"})
+    cleaned = sanitize_caseboard_report(
+        CaseboardReport(run_id="r_vs", hypotheses=[expand_hyp]), extra_secrets=("xy1",)
+    )
+    vs = cleaned.hypotheses[0].verdict_summary or ""
+    assert 1_990 <= len(vs) <= 2_000
+    assert "xy1" not in vs

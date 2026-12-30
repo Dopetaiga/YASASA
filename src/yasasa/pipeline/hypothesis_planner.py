@@ -442,23 +442,42 @@ class HypothesisPlanner:
                         )
                 continue
             bonus = 0
+            matched_sources: set[Literal["yasa", "sink_radar", "signal_scorer"]] = set()
             for sid in draft.source_ids:
                 if sid in items_by_id:
-                    bonus = max(bonus, items_by_id[sid].bonus)
+                    matched_item = items_by_id[sid]
+                    bonus = max(bonus, matched_item.bonus)
+                    matched_sources.add(matched_item.source)
                     accounted_ids.add(sid)
+            if not matched_sources:
+                norm_draft_vc = normalize_vuln_class(draft.vuln_class)
+                for cand_item in items:
+                    if (
+                        cand_item.file_path == seed_file
+                        and normalize_vuln_class(cand_item.vuln_class) == norm_draft_vc
+                    ):
+                        matched_sources.add(cand_item.source)
+                        bonus = max(bonus, cand_item.bonus)
+            # Enforce origin strictly from actual matched signal source(s)
+            if "yasa" in matched_sources:
+                verified_origin: HypothesisOrigin = "yasa"
+            elif "sink_radar" in matched_sources:
+                verified_origin = "sink_radar"
+            else:
+                verified_origin = "agent_map"
             if bonus == 0:
                 bonus = signal_bonus_by_file.get(seed_file, 0)
             pdir = _parent_dir(seed_file)
             prio = compute_priority(
                 draft.planner_tier,
-                draft.origin,
+                verified_origin,
                 signal_bonus=bonus,
                 same_dir_has_open=(pdir in seen_dirs),
             )
             rec = store.add_initial_hypothesis(
                 title=draft.title,
                 vuln_class=draft.vuln_class,
-                origin=draft.origin,
+                origin=verified_origin,
                 planner_tier=draft.planner_tier,
                 priority=prio,
                 attacker_premise=draft.attacker_premise,
@@ -480,24 +499,45 @@ class HypothesisPlanner:
                     enqueued.append(rec)
                     seen_dirs.add(pdir)
 
+        def _resolve_merged_target(item: _InputSignalItem) -> str | None:
+            norm_vc = normalize_vuln_class(item.vuln_class)
+            for rec in enqueued:
+                if (
+                    item.file_path in rec.seed_files
+                    and normalize_vuln_class(rec.vuln_class) == norm_vc
+                ):
+                    return rec.id
+            for rec in enqueued:
+                if item.file_path in rec.seed_files:
+                    anchor = rec.seed_anchors[0]
+                    if abs(anchor.line_start - item.line_start) <= 20:
+                        return rec.id
+            return None
+
         unselected: list[UnselectedSignal] = list(cutoff_unselected)
         for attr in plan_data.unselected:
             item = items_by_id.get(attr.source_id)
             if item is None or attr.source_id in accounted_ids:
                 continue
             accounted_ids.add(attr.source_id)
+            eff_reason: UnselectedReason = attr.reason
             merged_id: str | None = None
-            if attr.reason == "MERGED" and attr.merged_into_index is not None:
-                target_rec = enqueued_by_idx.get(attr.merged_into_index)
-                if target_rec is not None:
-                    merged_id = target_rec.id
+            if eff_reason == "MERGED":
+                if attr.merged_into_index is not None:
+                    target_rec = enqueued_by_idx.get(attr.merged_into_index)
+                    if target_rec is not None and target_rec.status == "OPEN":
+                        merged_id = target_rec.id
+                if merged_id is None:
+                    merged_id = _resolve_merged_target(item)
+                if merged_id is None:
+                    eff_reason = "LOW_RISK"
             unselected.append(
                 UnselectedSignal(
                     source=item.source,
                     file_path=item.file_path,
                     line_start=item.line_start,
                     vuln_class=item.vuln_class[:64],
-                    reason=attr.reason,
+                    reason=eff_reason,
                     merged_into_hypothesis_id=merged_id,
                 )
             )
@@ -506,16 +546,7 @@ class HypothesisPlanner:
         for item in items:
             if item.source_id in accounted_ids:
                 continue
-            # Heuristic: check if merged into an enqueued hypothesis on same file & vuln_class
-            matched_id: str | None = None
-            norm_vc = normalize_vuln_class(item.vuln_class)
-            for rec in enqueued:
-                if (
-                    item.file_path in rec.seed_files
-                    and normalize_vuln_class(rec.vuln_class) == norm_vc
-                ):
-                    matched_id = rec.id
-                    break
+            matched_id = _resolve_merged_target(item)
             reason: UnselectedReason = "MERGED" if matched_id is not None else "LOW_RISK"
             unselected.append(
                 UnselectedSignal(

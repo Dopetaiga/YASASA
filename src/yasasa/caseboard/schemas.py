@@ -29,6 +29,7 @@ MAX_GLOBAL_PIVOTS = 3
 MAX_ACTIVE_INVESTIGATIONS = 8
 MAX_DIGEST_CHARS = 2_500
 MAX_HELPER_SUMMARY_CHARS = 300
+MAX_VERDICT_SUMMARY_CHARS = 2_000
 
 Archetype = Literal["web_api", "cli_local", "library_protocol", "agent_mcp", "mixed"]
 HypothesisOrigin = Literal["yasa", "sink_radar", "agent_map", "pivot"]
@@ -144,7 +145,7 @@ class HypothesisRecord(BaseModel):
     steps_used: int = Field(default=0, ge=0)
     tokens_used: int = Field(default=0, ge=0)
     llm_calls_used: int = Field(default=0, ge=0)
-    verdict_summary: str | None = Field(default=None, max_length=600)
+    verdict_summary: str | None = Field(default=None, max_length=MAX_VERDICT_SUMMARY_CHARS)
     verified_citations: list[AnchorRef] = Field(default_factory=list)
 
     @field_validator("seed_files")
@@ -198,17 +199,6 @@ class CaseboardReport(BaseModel):
     )
     hypotheses: list[HypothesisRecord] = Field(default_factory=list, max_length=MAX_HYPOTHESES)
     unselected_signals: list[UnselectedSignal] = Field(default_factory=list)
-
-
-def _strip_partial_redacted_tail(text: str) -> str:
-    """Drop a trailing partial `[REDAC...` fragment left by hard length slicing."""
-    idx = text.rfind("[")
-    if idx == -1:
-        return text
-    tail = text[idx:]
-    if len(tail) < len(REDACTED_TOKEN) and REDACTED_TOKEN.startswith(tail):
-        return text[:idx]
-    return text
 
 
 def clamp_redacted_text(value: str, max_length: int) -> str:

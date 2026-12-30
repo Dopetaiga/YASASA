@@ -275,3 +275,125 @@ def test_planner_rejects_traversal_and_inaccessible_seed_files(tmp_path: Path) -
     assert outcome.enqueued == ()
     assert store.hypotheses == []
     assert len(outcome.unselected) == 2
+
+
+def test_planner_enforces_origin_and_never_leaves_merged_id_null(tmp_path: Path) -> None:
+    from yasasa.pipeline.signal_scorer import SignalCandidate
+
+    # NO Channel A (yasa) findings at all! Only 1 sink_radar and 3 signal_scorer signals.
+    ch_b = [
+        _finding(1, checker_id=FALLBACK_CHECKER_ID, file_path="app/sink.py", line=10),
+    ]
+    signals = [
+        SignalCandidate(
+            file_path="app/ssrf.py",
+            line_start=13,
+            line_end=15,
+            vuln_class="CWE-918:SSRF",
+            score=12,
+            reason="httpx call",
+        ),
+        SignalCandidate(
+            file_path="app/ssrf.py",
+            line_start=20,
+            line_end=22,
+            vuln_class="CWE-918:SSRF",
+            score=8,
+            reason="duplicate area",
+        ),
+        SignalCandidate(
+            file_path="app/unrelated.py",
+            line_start=50,
+            line_end=52,
+            vuln_class="CWE-22:PathTraversal",
+            score=5,
+            reason="unmatched merged",
+        ),
+    ]
+    store = CaseboardStore(run_id="r_orig")
+
+    plan_json = {
+        "hypotheses": [
+            {
+                # LLM falsely claims origin="yasa" for a signal_scorer item
+                "title": "SSRF in ssrf.py",
+                "vuln_class": "CWE-918:SSRF",
+                "origin": "yasa",
+                "planner_tier": "critical",
+                "attacker_premise": "p",
+                "expected_failure": "e",
+                "seed_file": "app/ssrf.py",
+                "line_start": 13,
+                "line_end": 15,
+                "source_ids": ["sig:0"],
+            },
+            {
+                # LLM falsely claims origin="yasa" for a Channel B sink_radar item
+                "title": "Sink fallback issue",
+                "vuln_class": "CWE-918:SSRF",
+                "origin": "yasa",
+                "planner_tier": "high",
+                "attacker_premise": "p",
+                "expected_failure": "e",
+                "seed_file": "app/sink.py",
+                "line_start": 10,
+                "line_end": 10,
+                "source_ids": [f"ch_b:{ch_b[0].finding_id}"],
+            },
+        ],
+        "unselected": [
+            # MERGED with null index -> must resolve to ssrf.py hypothesis id
+            {"source_id": "sig:1", "reason": "MERGED", "merged_into_index": None},
+            # MERGED with invalid index & no matching hypothesis -> reclassify to LOW_RISK
+            {"source_id": "sig:2", "reason": "MERGED", "merged_into_index": 99},
+        ],
+    }
+
+    def _handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": json.dumps(plan_json)},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 20, "total_tokens": 40},
+            },
+        )
+
+    settings = Settings(
+        strong=[Endpoint(base_url="http://127.0.0.1:9001/v1", model="strong-m")],  # type: ignore[arg-type]
+        cache_path=tmp_path / "cache.db",
+        max_llm_calls=5,
+        max_total_tokens=10_000,
+    )
+    with TieredModelGateway(
+        settings,
+        target=tmp_path / "repo",
+        transport=httpx.MockTransport(_handler),
+        sleep=lambda _: None,
+    ) as gw:
+        outcome = HypothesisPlanner(gw).plan(
+            store=store,
+            archetype="web_api",
+            entry_surfaces=(),
+            trust_boundaries=(),
+            findings=ch_b,
+            signals=signals,
+        )
+
+    by_file = {h.seed_files[0]: h for h in outcome.enqueued}
+    assert by_file["app/ssrf.py"].origin == "agent_map"
+    assert by_file["app/sink.py"].origin == "sink_radar"
+    assert all(h.origin != "yasa" for h in outcome.enqueued)
+
+    for u in outcome.unselected:
+        if u.reason == "MERGED":
+            assert u.merged_into_hypothesis_id is not None
+    by_unsel_file = {u.file_path: u for u in outcome.unselected}
+    assert by_unsel_file["app/ssrf.py"].reason == "MERGED"
+    assert by_unsel_file["app/ssrf.py"].merged_into_hypothesis_id == by_file["app/ssrf.py"].id
+    assert by_unsel_file["app/unrelated.py"].reason == "LOW_RISK"
+    assert by_unsel_file["app/unrelated.py"].merged_into_hypothesis_id is None

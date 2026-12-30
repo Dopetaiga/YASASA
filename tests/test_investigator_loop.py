@@ -341,3 +341,120 @@ def test_enclosing_investigate_budget_trip_marks_dropped_global_budget(tmp_path:
         assert gw.budget.budget_tripped is False
     finally:
         staging.cleanup()
+
+
+def test_session_readonly_ms_records_tool_duration_and_long_verdict_summary(
+    tmp_path: Path, monkeypatch: object
+) -> None:
+    import time
+
+    import pytest
+    from pydantic import ValidationError
+
+    from yasasa.pipeline.investigator import HypothesisVerdictSubmission
+    from yasasa.tools import ToolDispatcher
+
+    # Verify verdict_summary accepts 1200 chars and rejects 2001
+    ok_sub = HypothesisVerdictSubmission(
+        status="DISPROVED",
+        confidence=0.9,
+        verdict_summary="v" * 1_200,
+        remediation_suggestion="No action needed.",
+    )
+    assert len(ok_sub.verdict_summary) == 1_200
+    with pytest.raises(ValidationError):
+        HypothesisVerdictSubmission(
+            status="DISPROVED",
+            confidence=0.9,
+            verdict_summary="v" * 2_001,
+            remediation_suggestion="No action needed.",
+        )
+
+    repo = tmp_path / "repo"
+    (repo / "app").mkdir(parents=True)
+    (repo / "app" / "routes.py").write_text("x = 1\n", encoding="utf-8")
+    staging = create_staging_view(repo, excluded_dirs=(), allowed_extensions=(".py",))
+    try:
+        sandbox = StagingFileSandbox(staging.staging_dir, staging.model_accessible_files)
+        store = CaseboardStore(
+            run_id="0123456789abcdef", accessible_files=staging.model_accessible_files
+        )
+        hyp = store.add_initial_hypothesis(
+            title="Readonly timing test",
+            vuln_class="CWE-20",
+            origin="agent_map",
+            planner_tier="medium",
+            priority=50,
+            attacker_premise="p",
+            expected_failure="e",
+            seed_files=["app/routes.py"],
+            seed_anchors=[AnchorRef(file_path="app/routes.py", line_start=1, line_end=1)],
+        )
+        assert hyp is not None
+
+        orig_exec = ToolDispatcher.execute_readonly
+
+        def _slow_exec(self: ToolDispatcher, **kwargs: object) -> object:
+            time.sleep(0.015)
+            return orig_exec(self, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(ToolDispatcher, "execute_readonly", _slow_exec)  # type: ignore[attr-defined]
+
+        replies = iter(
+            [
+                _tool_reply(
+                    [
+                        (
+                            "c1",
+                            "read_file_lines",
+                            {"file_path": "app/routes.py", "start_line": 1, "end_line": 1},
+                        )
+                    ]
+                ),
+                _tool_reply(
+                    [
+                        (
+                            "c2",
+                            TERMINAL_HYPOTHESIS_TOOL,
+                            {
+                                "status": "DISPROVED",
+                                "confidence": 0.9,
+                                "verdict_summary": "x" * 1_000,
+                                "remediation_suggestion": "No change needed.",
+                                "evidence": [],
+                                "checklist": [],
+                            },
+                        )
+                    ]
+                ),
+            ]
+        )
+        settings = Settings(
+            strong=[Endpoint(base_url="http://127.0.0.1:9001/v1", model="strong-m")],  # type: ignore[arg-type]
+            cache_path=tmp_path / "cache.db",
+            max_llm_calls=10,
+            max_total_tokens=20_000,
+        )
+        collector = DiagnosticsCollector("audit")
+        with TieredModelGateway(
+            settings,
+            target=repo,
+            transport=httpx.MockTransport(lambda _r: next(replies)),
+            sleep=lambda _: None,
+        ) as gw:
+            hyp_budget = ScopedBudgetView(gw.budget, name="H1", max_tokens=10_000, max_calls=6)
+            with capture(collector):
+                res = HypothesisInvestigator(gw, EvidenceVerifier()).investigate(
+                    store=store,
+                    hypothesis=hyp,
+                    sandbox=sandbox,
+                    repo_fingerprint=staging.repo_fingerprint,
+                    rule_bundle_hash="a" * 64,
+                    hyp_budget=hyp_budget,
+                )
+        assert res.status == "DISPROVED"
+        diag = collector.build("0123456789abcdef", 50, 50)
+        assert len(diag.sessions) == 1
+        assert diag.sessions[0].readonly_ms >= 10
+    finally:
+        staging.cleanup()
