@@ -520,6 +520,7 @@ def test_char_limit_and_envelope_limit_refresh_truncation_hints(tmp_path: Path) 
         assert line_nums
         last_ln = line_nums[-1]
         assert last_ln < 120
+        assert d_fn["end_line"] == last_ln
         assert d_fn["next_start_line"] in {last_ln, last_ln + 1}
         assert f"start_line={d_fn['next_start_line']}" in d_fn["truncation_hint"]
 

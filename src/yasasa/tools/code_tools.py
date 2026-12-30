@@ -1038,10 +1038,12 @@ class ToolDispatcher:
                 f"end_line={min(orig_end, next_ln + MAX_READ_LINES - 1)})"
             )
             if type(item.get("end_line")) is int:
-                item["end_line"] = min(item["end_line"], last_seen)
+                item["end_line"] = min(orig_end, last_seen)
         else:
             item["next_start_line"] = None
             item["truncation_hint"] = None
+            if type(item.get("end_line")) is int:
+                item["end_line"] = min(orig_end, last_seen)
 
     def _exec_read_symbol(
         self, arguments: Mapping[str, Any], *, deadline: float
