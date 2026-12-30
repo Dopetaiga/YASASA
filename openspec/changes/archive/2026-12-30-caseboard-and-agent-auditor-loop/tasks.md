@@ -41,4 +41,4 @@
 
 - [x] 7.1 前置检查：已于 PR #13（`3f73e88`）合入并修复 Change 10a `fastmcp/server/auth` 实测发现的 `redaction_v4` 3 文件换行吞行与 `unquoted_ident` 误伤（以及 `verifier_v2` `fallback_redact_text`）。
 - [x] 7.2 既有靶标对照：`fastmcp/server/auth`、`node-express-boilerplate` 已完成 `default` vs `agent` 对照验证，确认 `default` 既有召回（`createNodejsApp.js:11`）零回退。
-- [ ] 7.3 独立阳性对照验收：在 3–4 个严格隔离的公开 `pre-patch` 仓（锁定 `repo + commit + CVE/GHSA`）上跑通 `--audit-profile agent`，统计：阳性对照命中率（目标 `>= 50%` `CONFIRMED` 或 `NEEDS_REVIEW`）、按来源唯一新增线索数、有效可核对线索数、**每 100k Token 有效可核对线索数**与 TS/JS 符号工具空命中率，据此排期 Change 11。
+- [x] 7.3 独立阳性对照验收：已在 3 个锁定公开 `pre-patch` 仓（`starlette` CVE-2023-29159、`gitpython` CVE-2022-24439、`simple_git` CVE-2022-24066）盲测跑通 `--audit-profile agent`；PR #16（`961bad4`）修复 3 项内部缺陷后，命中率从 `1/3 (33.3%)` 提升至 `3/3 (100.0%)`（严格仅计直击锚点为 `2/3 = 66.7%`，过 `>= 50%` 门禁），有效可核对线索 `1 → 3`（每 100k Token `0.105 → 0.250`），Python 与 TS 符号工具空命中率均为 `0.0%`（详表见 `docs/benchmarks/change10b_positive_control_report.md`）。`--audit-profile default` 继续保持发布默认，`tree-sitter`/`run_yasa_targeted`/`tsconfig paths` 暂缓排期。
