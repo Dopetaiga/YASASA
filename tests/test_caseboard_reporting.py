@@ -316,6 +316,8 @@ def test_cli_caseboard_summary_includes_dropped_early_stop_and_pivots(tmp_path: 
     (repo / "app" / "main.py").write_text("x = 1\n", encoding="utf-8")
 
     # Verify tri-state CLI flags parse cleanly via Typer (offline mode)
+    import re
+
     runner = CliRunner()
     res = runner.invoke(
         app,
@@ -323,8 +325,9 @@ def test_cli_caseboard_summary_includes_dropped_early_stop_and_pivots(tmp_path: 
         env={"COLUMNS": "140", "NO_COLOR": "1"},
     )
     assert res.exit_code == 0
-    assert "--overlay-entrypoints" in res.output
-    assert "--no-overlay-entrypoints" in res.output
+    plain_help = re.sub(r"\x1b\[[0-9;]*m", "", res.output)
+    assert "--overlay-entrypoints" in plain_help
+    assert "--no-overlay-entrypoints" in plain_help
 
     def _fake_cmd(_s: Path, _r: Path, rep_dir: Path) -> list[str]:
         sarif = '{"version":"2.1.0","runs":[{"results":[]}]}'
