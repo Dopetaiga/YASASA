@@ -695,3 +695,132 @@ def test_dropped_single_cap_resets_consecutive_disproved_streak(
         )
     finally:
         staging.cleanup()
+
+
+def test_agent_map_disproved_streak_does_not_early_stop_with_open_instrumented(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from yasasa.pipeline import agent_orchestrator
+    from yasasa.pipeline.hypothesis_planner import PlannerOutcome
+
+    repo = tmp_path / "repo"
+    (repo / "app").mkdir(parents=True)
+    for i in range(4):
+        (repo / "app" / f"f{i}.py").write_text("x = 1\n", encoding="utf-8")
+    staging = create_staging_view(repo, excluded_dirs=(), allowed_extensions=(".py",))
+    try:
+        sandbox = StagingFileSandbox(staging.staging_dir, staging.model_accessible_files)
+        settings = Settings(
+            audit_profile="agent",
+            early_stop_disproved=True,
+            strong=[Endpoint(base_url="http://127.0.0.1:9001/v1", model="strong-m")],  # type: ignore[arg-type]
+            cache_path=tmp_path / "ces.db",
+            max_llm_calls=40,
+            max_total_tokens=100_000,
+        )
+        quota = QuotaAllocation.compute(
+            total_tokens=100_000, total_calls=40, enable_falsifier=False
+        )
+
+        # Case A: 3 high-priority agent_map DISPROVED + 1 remaining OPEN sink_radar -> DO NOT stop
+        store_a = CaseboardStore(run_id="r_a", accessible_files=staging.model_accessible_files)
+        for i in range(3):
+            store_a.add_initial_hypothesis(
+                title=f"Map {i}",
+                vuln_class="CWE-20",
+                origin="agent_map",
+                planner_tier="high",
+                priority=90 - i,
+                attacker_premise="p",
+                expected_failure="e",
+                seed_files=[f"app/f{i}.py"],
+                seed_anchors=[AnchorRef(file_path=f"app/f{i}.py", line_start=1, line_end=1)],
+            )
+        store_a.add_initial_hypothesis(
+            title="Sink lead",
+            vuln_class="CWE-78",
+            origin="sink_radar",
+            planner_tier="high",
+            priority=70,
+            attacker_premise="p",
+            expected_failure="e",
+            seed_files=["app/f3.py"],
+            seed_anchors=[AnchorRef(file_path="app/f3.py", line_start=1, line_end=1)],
+        )
+
+        def _fake_plan(_self: object, **_kwargs: object) -> PlannerOutcome:
+            return PlannerOutcome(enqueued=(), unselected=())
+
+        def _fake_disprove(
+            _self: object, *, hypothesis: object, **_kwargs: object
+        ) -> HypothesisInvestigationResult:
+            return HypothesisInvestigationResult(
+                hypothesis_id=hypothesis.id,  # type: ignore[attr-defined]
+                status="DISPROVED",
+                verdict_summary="disproved",
+            )
+
+        monkeypatch.setattr(agent_orchestrator.HypothesisPlanner, "plan", _fake_plan)
+        monkeypatch.setattr(
+            agent_orchestrator.HypothesisInvestigator, "investigate", _fake_disprove
+        )
+
+        with TieredModelGateway(
+            settings,
+            target=repo,
+            transport=httpx.MockTransport(lambda _r: httpx.Response(200)),
+            sleep=lambda _: None,
+        ) as gw:
+            out_a = run_agent_investigation_stages(
+                settings=settings,
+                store=store_a,
+                gateway=gw,
+                sandbox=sandbox,
+                verifier=EvidenceVerifier(),
+                repo_fingerprint=staging.repo_fingerprint,
+                rule_bundle_hash="a" * 64,
+                findings=(),
+                signals=(),
+                quota=quota,
+            )
+        assert out_a.caseboard_report.early_stopped is False
+        assert sum(1 for h in out_a.caseboard_report.hypotheses if h.status == "DISPROVED") == 4
+
+        # Case B: 2 agent_map + 1 sink_radar DISPROVED with remaining OPEN -> DO early-stop!
+        store_b = CaseboardStore(run_id="r_b", accessible_files=staging.model_accessible_files)
+        origins = ["agent_map", "agent_map", "sink_radar", "sink_radar"]
+        for i, orig in enumerate(origins):
+            store_b.add_initial_hypothesis(
+                title=f"H{i}",
+                vuln_class="CWE-78",
+                origin=orig,  # type: ignore[arg-type]
+                planner_tier="high",
+                priority=90 - i,
+                attacker_premise="p",
+                expected_failure="e",
+                seed_files=[f"app/f{i}.py"],
+                seed_anchors=[AnchorRef(file_path=f"app/f{i}.py", line_start=1, line_end=1)],
+            )
+        with TieredModelGateway(
+            settings.model_copy(update={"cache_path": tmp_path / "ces_b.db"}),
+            target=repo,
+            transport=httpx.MockTransport(lambda _r: httpx.Response(200)),
+            sleep=lambda _: None,
+        ) as gw:
+            out_b = run_agent_investigation_stages(
+                settings=settings,
+                store=store_b,
+                gateway=gw,
+                sandbox=sandbox,
+                verifier=EvidenceVerifier(),
+                repo_fingerprint=staging.repo_fingerprint,
+                rule_bundle_hash="a" * 64,
+                findings=(),
+                signals=(),
+                quota=quota,
+            )
+        assert out_b.caseboard_report.early_stopped is True
+        assert sum(1 for h in out_b.caseboard_report.hypotheses if h.status == "DISPROVED") == 3
+        assert sum(1 for h in out_b.caseboard_report.hypotheses if h.status == "OPEN") == 1
+    finally:
+        staging.cleanup()

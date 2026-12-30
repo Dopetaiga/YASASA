@@ -47,7 +47,11 @@
 - **THEN** `Signal Scorer` 在该父目录下最多保留得分最高的 2 个信号点，其余名额留给其他目录
 
 ### Requirement: `HypothesisPlanner` 确定性优先级与 `unselected_signals` 归因
-`HypothesisPlanner`（`strong`，最多 2 步）MUST 融合 `MAP` + 全部 Ch A（YASA）+ Top-20 Ch B（`deterministic_sink_fallback`）+ 信号点，输出离散 `planner_tier`（`critical`/`high`/`medium`），初始入队 `K_init <= 5`。`priority` MUST 按 `tier_base + origin_weight + signal_bonus - same_dir_penalty` 计算并裁剪至 `1..100`，平局键为 `(seed_files[0], seed_anchors[0].line_start, id)`；未入围项 MUST 归因写入 `caseboard.json` 的 `unselected_signals`。
+`HypothesisPlanner`（`strong`，最多 2 步）MUST 融合 `MAP` + 全部 Ch A（YASA）+ Top-20 Ch B（`deterministic_sink_fallback`）+ 信号点，输出离散 `planner_tier`（`critical`/`high`/`medium`），初始入队 `K_init <= 5` 并为 `yasa`/`sink_radar` 保留最多 2 个保底名额。`priority` MUST 按 `tier_base + origin_weight + signal_bonus - same_dir_penalty` 计算并裁剪至 `1..100`，平局键为 `(seed_files[0], seed_anchors[0].line_start, id)`；未入围项 MUST 归因写入 `unselected_signals`。
+
+#### Scenario: Planner 选满启发式时确定性保留仪器线索
+- **WHEN** 候选池存在 `yasa` 或 `sink_radar` 线索，但 LLM 选择不足 `min(2, available_instrumented_count)` 条且选满 5 条 `agent_map` 假设
+- **THEN** 编排器确定性提升最高分未入选的 `yasa`/`sink_radar` 线索替换优先级最低的 `agent_map` 项，并将被替换项以 `BELOW_PREFILTER_CUTOFF` 记入 `unselected_signals`
 
 #### Scenario: Planner 失败优雅退化
 - **WHEN** `HypothesisPlanner` 调用超时、返回非法 JSON 或触发阶段预算上限
@@ -58,7 +62,7 @@
 - **THEN** 2 条 Ch A 与前 20 条 Ch B 中未入围项分别记录 `MERGED`/`LOW_RISK`/`DUPLICATE`，第 21–25 条 Ch B 批量记录 `BELOW_PREFILTER_CUTOFF`，且同分假设严格按 `(seed_files[0], seed_anchors[0].line_start, id)` 排序
 
 ### Requirement: 连续 `DISPROVED` 早停门禁
-调度器 MUST 按 `priority` 降序出队 `OPEN` 假设；当连续 3 个出队假设结案为 `DISPROVED` 且期间未派生任何新假设时，默认立即早停并记录 `early_stopped=True` 与 `early_stop_reason`（传入 `--no-early-stop` 时关闭该早停规则）。
+调度器 MUST 按 `priority` 降序出队 `OPEN` 假设；当连续 3 个出队假设结案为 `DISPROVED` 且期间未派生任何新假设时，默认立即早停并记录 `early_stopped=True` 与 `early_stop_reason`（传入 `--no-early-stop` 时关闭该早停规则）。若该连续 3 条 `DISPROVED` 全部来自 `agent_map` 启发式且队列中仍存在 `OPEN` 的 `yasa`/`sink_radar` 线索，则 MUST 抑制早停直至仪器线索被调查或队列不再保留 `OPEN` 仪器线索。
 
 #### Scenario: 连续 3 个证伪触发早停
 - **WHEN** 未设置 `--no-early-stop`，依次出队的 3 个假设均结案为 `DISPROVED` 且未调用成功 `propose_hypothesis`

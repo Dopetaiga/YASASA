@@ -229,7 +229,7 @@ def run_agent_investigation_stages(
     t_inv = time.monotonic_ns()
     results: list[HypothesisInvestigationResult] = []
     investigated_count = 0
-    consecutive_disproved = 0
+    disproved_streak_origins: list[str] = []
     reserve_fal_tokens = quota.falsifier_quota.max_tokens if settings.enable_falsifier else 0
     reserve_fal_calls = quota.falsifier_quota.max_calls if settings.enable_falsifier else 0
 
@@ -312,22 +312,34 @@ def run_agent_investigation_stages(
                 store.mark_remaining_global_budget_dropped("GLOBAL_BUDGET_TRIPPED")
                 break
 
-            # Consecutive DISPROVED early-stop gate (reset whenever any pivot was spawned)
+            # Consecutive DISPROVED early-stop gate:
+            # - Reset whenever a pivot is spawned or a non-DISPROVED outcome arrives.
+            # - Suppress early stop if the streak consists solely of agent_map heuristics
+            #   while OPEN instrumented leads (yasa / sink_radar) remain in the queue.
             if res.pivots_spawned > 0:
-                consecutive_disproved = 0
+                disproved_streak_origins.clear()
             elif res.status == "DISPROVED":
-                consecutive_disproved += 1
+                disproved_streak_origins.append(hyp.origin)
                 if (
                     settings.early_stop_disproved
-                    and consecutive_disproved >= CONSECUTIVE_DISPROVED_EARLY_STOP
+                    and len(disproved_streak_origins) >= CONSECUTIVE_DISPROVED_EARLY_STOP
                 ):
-                    store.mark_early_stopped(
-                        f"Stopped after {consecutive_disproved} consecutive DISPROVED hypotheses "
-                        "with no new pivots"
+                    recent = disproved_streak_origins[-CONSECUTIVE_DISPROVED_EARLY_STOP:]
+                    streak_has_instrumented = any(o in {"yasa", "sink_radar"} for o in recent)
+                    has_open_instrumented = any(
+                        h.status == "OPEN" and h.origin in {"yasa", "sink_radar"}
+                        for h in store.hypotheses
                     )
-                    break
+                    if store.open_count() > 0 and not (
+                        has_open_instrumented and not streak_has_instrumented
+                    ):
+                        store.mark_early_stopped(
+                            f"Stopped after {len(disproved_streak_origins)} consecutive "
+                            "DISPROVED hypotheses with no new pivots"
+                        )
+                        break
             else:
-                consecutive_disproved = 0
+                disproved_streak_origins.clear()
 
     timings["INVESTIGATE"] = (time.monotonic_ns() - t_inv) // 1_000_000
 
