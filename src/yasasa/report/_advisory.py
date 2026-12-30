@@ -63,11 +63,19 @@ def render_advisory_markdown(
     report: AnyAuditReport,
 ) -> str:
     """Render a strictly defensive, sanitized upstream community disclosure draft."""
-    channel_desc = (
-        "deterministic sink localization + bounded reverse-trace verification"
-        if finding.checker_id == "deterministic_sink_fallback"
-        else "static taint analysis and deterministic source-line verification"
-    )
+    if finding.checker_id == "agent_pivot":
+        channel_desc = (
+            "autonomous pivot hypothesis-driven investigation (derived from a prior "
+            "agent hypothesis) and deterministic source-line verification"
+        )
+    elif finding.checker_id == "agent_hypothesis":
+        channel_desc = (
+            "autonomous hypothesis-driven investigation and deterministic source-line verification"
+        )
+    elif finding.checker_id == "deterministic_sink_fallback":
+        channel_desc = "deterministic sink localization + bounded reverse-trace verification"
+    else:
+        channel_desc = "static taint analysis and deterministic source-line verification"
     lines: list[str] = [
         f"# Security Advisory Draft: {_inline(finding.cwe_tag)} in `{_inline(finding.sink_file)}`",
         "",

@@ -107,6 +107,14 @@ class BudgetTracker:
         with self._lock:
             self._listeners.append(listener)
 
+    def remove_settlement_listener(self, listener: SettlementListener) -> None:
+        """Idempotently unregister a settlement listener under lock."""
+        with self._lock:
+            try:
+                self._listeners.remove(listener)
+            except ValueError:
+                pass
+
     def reserve(self, estimated_prompt_tokens: int, max_output_tokens: int) -> int:
         if estimated_prompt_tokens < 0 or max_output_tokens <= 0:
             raise ValueError("Invalid token estimate or output limit")

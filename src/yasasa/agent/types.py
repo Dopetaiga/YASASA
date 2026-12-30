@@ -86,6 +86,7 @@ class AgentLoopConfig[T: BaseModel]:
     max_verifier_repairs: int = 1
     max_readonly_calls_per_turn: int = 8
     required_trust_domain: tuple[str, str, int] | None = None
+    untracked_diagnostic_tools: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
