@@ -397,3 +397,110 @@ def test_planner_enforces_origin_and_never_leaves_merged_id_null(tmp_path: Path)
     assert by_unsel_file["app/ssrf.py"].merged_into_hypothesis_id == by_file["app/ssrf.py"].id
     assert by_unsel_file["app/unrelated.py"].reason == "LOW_RISK"
     assert by_unsel_file["app/unrelated.py"].merged_into_hypothesis_id is None
+
+
+def test_planner_origin_floor_reserves_up_to_two_instrumented_slots(tmp_path: Path) -> None:
+    from yasasa.pipeline.signal_scorer import SignalCandidate
+
+    ch_b = [
+        _finding(
+            1,
+            checker_id=FALLBACK_CHECKER_ID,
+            file_path="lib/runner.py",
+            line=50,
+            cwe="CWE-78:CommandInjection",
+        ),
+        _finding(
+            2,
+            checker_id=FALLBACK_CHECKER_ID,
+            file_path="lib/fs.py",
+            line=20,
+            cwe="CWE-22:PathTraversal",
+        ),
+        _finding(
+            3,
+            checker_id=FALLBACK_CHECKER_ID,
+            file_path="lib/net.py",
+            line=80,
+            cwe="CWE-918:SSRF",
+        ),
+    ]
+    signals = [
+        SignalCandidate(
+            file_path=f"lib/heuristic_{i}.py",
+            line_start=10 + i,
+            line_end=12 + i,
+            vuln_class="CWE-20:InputValidation",
+            score=10 - i,
+            reason="heuristic",
+        )
+        for i in range(5)
+    ]
+    store = CaseboardStore(run_id="r_floor")
+
+    # LLM erroneously picks 5 agent_map heuristics and drops all 3 sink_radar leads
+    plan_json = {
+        "hypotheses": [
+            {
+                "title": f"Heuristic {i}",
+                "vuln_class": "CWE-20:InputValidation",
+                "origin": "agent_map",
+                "planner_tier": "high" if i < 2 else "medium",
+                "attacker_premise": "p",
+                "expected_failure": "e",
+                "seed_file": f"lib/heuristic_{i}.py",
+                "line_start": 10 + i,
+                "line_end": 12 + i,
+                "source_ids": [f"sig:{i}"],
+            }
+            for i in range(5)
+        ],
+        "unselected": [],
+    }
+
+    def _handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": json.dumps(plan_json)},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 20, "total_tokens": 40},
+            },
+        )
+
+    settings = Settings(
+        strong=[Endpoint(base_url="http://127.0.0.1:9001/v1", model="strong-m")],  # type: ignore[arg-type]
+        cache_path=tmp_path / "cache.db",
+        max_llm_calls=5,
+        max_total_tokens=10_000,
+    )
+    with TieredModelGateway(
+        settings,
+        target=tmp_path / "repo",
+        transport=httpx.MockTransport(_handler),
+        sleep=lambda _: None,
+    ) as gw:
+        outcome = HypothesisPlanner(gw).plan(
+            store=store,
+            archetype="library_protocol",
+            entry_surfaces=(),
+            trust_boundaries=(),
+            findings=ch_b,
+            signals=signals,
+        )
+
+    assert len(outcome.enqueued) == 5
+    instrumented = [h for h in outcome.enqueued if h.origin in {"yasa", "sink_radar"}]
+    assert len(instrumented) == 2
+    promoted_files = {h.seed_files[0] for h in instrumented}
+    assert promoted_files == {"lib/runner.py", "lib/net.py"}  # CWE-78 + CWE-918 outrank CWE-22
+    bumped = [
+        u
+        for u in outcome.unselected
+        if u.file_path.startswith("lib/heuristic_") and u.reason == "BELOW_PREFILTER_CUTOFF"
+    ]
+    assert len(bumped) == 2

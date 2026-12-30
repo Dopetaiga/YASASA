@@ -36,6 +36,8 @@ from ..security import RedactionError, redact_log_text
 from .signal_scorer import SignalCandidate
 
 TOP_CHANNEL_B_FOR_PLANNER = 20
+INSTRUMENTED_ORIGIN_FLOOR = 2
+_INSTRUMENTED_SOURCES: frozenset[str] = frozenset({"yasa", "sink_radar"})
 
 _TIER_BASE: dict[PlannerTier, int] = {
     "critical": 70,
@@ -62,6 +64,17 @@ def compute_priority(
     penalty = 5 if same_dir_has_open else 0
     raw = _TIER_BASE[planner_tier] + _ORIGIN_WEIGHT[origin] + clamped_bonus - penalty
     return max(1, min(100, raw))
+
+
+def _instrumented_danger_rank(vuln_class: str) -> int:
+    norm = normalize_vuln_class(vuln_class)
+    if norm in {"cwe-78", "cwe-88", "cwe-94"}:
+        return 0
+    if norm == "cwe-918":
+        return 1
+    if norm == "cwe-22":
+        return 2
+    return 3
 
 
 def _parent_dir(rel_path: str) -> str:
@@ -373,6 +386,9 @@ class HypothesisPlanner:
             f"Select at most {MAX_INITIAL_HYPOTHESES} highest-value security hypotheses "
             "to investigate next (assign discrete planner_tier: critical|high|medium).\n"
             "Do NOT assign numeric priorities; the kernel computes priority deterministically.\n"
+            "Never drop all `yasa` or `sink_radar` subprocess/exec/spawn/command/path leads "
+            "in favor of speculative `agent_map` expressions, especially for "
+            "`library_protocol` repositories.\n"
             "Attribute every unselected signal in `unselected` with reason "
             "MERGED, LOW_RISK, or DUPLICATE.\n"
             "Never generate exploits or payloads.\n\n"
@@ -417,10 +433,28 @@ class HypothesisPlanner:
                 signal_bonus_by_file.get(item.file_path, 0), item.bonus
             )
 
+        @dataclass(frozen=True, slots=True)
+        class _SelectedDraft:
+            orig_idx: int | None
+            title: str
+            vuln_class: str
+            origin: HypothesisOrigin
+            planner_tier: PlannerTier
+            priority: int
+            attacker_premise: str
+            expected_failure: str
+            seed_file: str
+            line_start: int
+            line_end: int
+            target_symbol: str | None
+            source_ids: tuple[str, ...]
+
         enqueued_by_idx: dict[int, HypothesisRecord] = {}
         enqueued: list[HypothesisRecord] = []
         accounted_ids: set[str] = set()
         seen_dirs: set[str] = set()
+        selected_drafts: list[_SelectedDraft] = []
+        bumped_unselected: list[UnselectedSignal] = []
 
         for idx, draft in enumerate(plan_data.hypotheses[:MAX_INITIAL_HYPOTHESES]):
             seed_file, path_err_code, _path_err_msg = validate_accessible_repo_path(
@@ -443,11 +477,13 @@ class HypothesisPlanner:
                 continue
             bonus = 0
             matched_sources: set[Literal["yasa", "sink_radar", "signal_scorer"]] = set()
+            matched_sids: list[str] = []
             for sid in draft.source_ids:
                 if sid in items_by_id:
                     matched_item = items_by_id[sid]
                     bonus = max(bonus, matched_item.bonus)
                     matched_sources.add(matched_item.source)
+                    matched_sids.append(sid)
                     accounted_ids.add(sid)
             if not matched_sources:
                 norm_draft_vc = normalize_vuln_class(draft.vuln_class)
@@ -458,6 +494,9 @@ class HypothesisPlanner:
                     ):
                         matched_sources.add(cand_item.source)
                         bonus = max(bonus, cand_item.bonus)
+                        if cand_item.source_id not in accounted_ids:
+                            matched_sids.append(cand_item.source_id)
+                            accounted_ids.add(cand_item.source_id)
             # Enforce origin strictly from actual matched signal source(s)
             if "yasa" in matched_sources:
                 verified_origin: HypothesisOrigin = "yasa"
@@ -474,30 +513,144 @@ class HypothesisPlanner:
                 signal_bonus=bonus,
                 same_dir_has_open=(pdir in seen_dirs),
             )
+            seen_dirs.add(pdir)
+            selected_drafts.append(
+                _SelectedDraft(
+                    orig_idx=idx,
+                    title=draft.title,
+                    vuln_class=draft.vuln_class,
+                    origin=verified_origin,
+                    planner_tier=draft.planner_tier,
+                    priority=prio,
+                    attacker_premise=draft.attacker_premise,
+                    expected_failure=draft.expected_failure,
+                    seed_file=seed_file,
+                    line_start=draft.line_start,
+                    line_end=max(draft.line_start, draft.line_end),
+                    target_symbol=draft.target_symbol,
+                    source_ids=tuple(matched_sids),
+                )
+            )
+
+        # Deterministic origin floor: reserve up to INSTRUMENTED_ORIGIN_FLOOR slots (within
+        # K_init <= MAX_INITIAL_HYPOTHESES) for top unselected yasa / sink_radar leads.
+        candidate_instrumented = [
+            item
+            for item in items
+            if item.source in _INSTRUMENTED_SOURCES and item.source_id not in accounted_ids
+        ]
+        selected_instrumented_count = sum(
+            1 for d in selected_drafts if d.origin in _INSTRUMENTED_SOURCES
+        )
+        available_total_instrumented = selected_instrumented_count + len(candidate_instrumented)
+        target_floor = min(INSTRUMENTED_ORIGIN_FLOOR, available_total_instrumented)
+        needed = max(0, target_floor - selected_instrumented_count)
+
+        if needed > 0 and candidate_instrumented:
+            candidate_instrumented.sort(
+                key=lambda item: (
+                    0 if item.source == "yasa" else 1,
+                    _instrumented_danger_rank(item.vuln_class),
+                    -item.bonus,
+                    item.file_path,
+                    item.line_start,
+                    item.source_id,
+                )
+            )
+            promoted_dirs = {_parent_dir(d.seed_file) for d in selected_drafts}
+            promoted_count = 0
+            for item in candidate_instrumented:
+                if promoted_count >= needed:
+                    break
+                val_path, path_err, _ = validate_accessible_repo_path(
+                    item.file_path, store.accessible_files
+                )
+                if path_err is not None or val_path is None:
+                    continue
+                if len(selected_drafts) >= MAX_INITIAL_HYPOTHESES:
+                    # Drop the lowest-priority agent_map draft (tie-break: later LLM index)
+                    removable_indices = [
+                        i for i, d in enumerate(selected_drafts) if d.origin == "agent_map"
+                    ]
+                    if not removable_indices:
+                        break
+                    drop_i = min(
+                        removable_indices,
+                        key=lambda i: (
+                            selected_drafts[i].priority,
+                            -(selected_drafts[i].orig_idx or 0),
+                        ),
+                    )
+                    dropped_draft = selected_drafts.pop(drop_i)
+                    bumped_unselected.append(
+                        UnselectedSignal(
+                            source="signal_scorer",
+                            file_path=dropped_draft.seed_file,
+                            line_start=dropped_draft.line_start,
+                            vuln_class=dropped_draft.vuln_class[:64],
+                            reason="BELOW_PREFILTER_CUTOFF",
+                        )
+                    )
+                promoted_origin: HypothesisOrigin = (
+                    "yasa" if item.source == "yasa" else "sink_radar"
+                )
+                pdir = _parent_dir(val_path)
+                prio = compute_priority(
+                    "high",
+                    promoted_origin,
+                    signal_bonus=item.bonus,
+                    same_dir_has_open=(pdir in promoted_dirs),
+                )
+                promoted_dirs.add(pdir)
+                accounted_ids.add(item.source_id)
+                selected_drafts.append(
+                    _SelectedDraft(
+                        orig_idx=None,
+                        title=f"Investigate {item.vuln_class} in {val_path}"[:160],
+                        vuln_class=item.vuln_class[:64],
+                        origin=promoted_origin,
+                        planner_tier="high",
+                        priority=prio,
+                        attacker_premise=(
+                            f"Untrusted input may reach {val_path}:{item.line_start}"
+                        ),
+                        expected_failure=(
+                            f"Missing validation or authorization leads to {item.vuln_class}"
+                        ),
+                        seed_file=val_path,
+                        line_start=item.line_start,
+                        line_end=max(item.line_start, item.line_end),
+                        target_symbol=item.symbol,
+                        source_ids=(item.source_id,),
+                    )
+                )
+                promoted_count += 1
+
+        for sd in selected_drafts[:MAX_INITIAL_HYPOTHESES]:
             rec = store.add_initial_hypothesis(
-                title=draft.title,
-                vuln_class=draft.vuln_class,
-                origin=verified_origin,
-                planner_tier=draft.planner_tier,
-                priority=prio,
-                attacker_premise=draft.attacker_premise,
-                expected_failure=draft.expected_failure,
-                seed_files=[seed_file],
+                title=sd.title,
+                vuln_class=sd.vuln_class,
+                origin=sd.origin,
+                planner_tier=sd.planner_tier,
+                priority=sd.priority,
+                attacker_premise=sd.attacker_premise,
+                expected_failure=sd.expected_failure,
+                seed_files=[sd.seed_file],
                 seed_anchors=[
                     AnchorRef(
-                        file_path=seed_file,
-                        line_start=draft.line_start,
-                        line_end=max(draft.line_start, draft.line_end),
-                        symbol=draft.target_symbol,
+                        file_path=sd.seed_file,
+                        line_start=sd.line_start,
+                        line_end=sd.line_end,
+                        symbol=sd.target_symbol,
                     )
                 ],
-                dedup_symbol=draft.target_symbol,
+                dedup_symbol=sd.target_symbol,
             )
             if rec is not None:
-                enqueued_by_idx[idx] = rec
+                if sd.orig_idx is not None:
+                    enqueued_by_idx[sd.orig_idx] = rec
                 if rec.status == "OPEN":
                     enqueued.append(rec)
-                    seen_dirs.add(pdir)
 
         def _resolve_merged_target(item: _InputSignalItem) -> str | None:
             norm_vc = normalize_vuln_class(item.vuln_class)
@@ -514,7 +667,7 @@ class HypothesisPlanner:
                         return rec.id
             return None
 
-        unselected: list[UnselectedSignal] = list(cutoff_unselected)
+        unselected: list[UnselectedSignal] = [*cutoff_unselected, *bumped_unselected]
         for attr in plan_data.unselected:
             item = items_by_id.get(attr.source_id)
             if item is None or attr.source_id in accounted_ids:

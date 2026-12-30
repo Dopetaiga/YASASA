@@ -458,3 +458,82 @@ def test_session_readonly_ms_records_tool_duration_and_long_verdict_summary(
         assert diag.sessions[0].readonly_ms >= 10
     finally:
         staging.cleanup()
+
+
+def test_investigator_prompt_includes_generic_cwe88_rubric_and_pivot_nudge(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    (repo / "app").mkdir(parents=True)
+    (repo / "app" / "runner.py").write_text("def run(args): return args\n", encoding="utf-8")
+    staging = create_staging_view(repo, excluded_dirs=(), allowed_extensions=(".py",))
+    try:
+        sandbox = StagingFileSandbox(staging.staging_dir, staging.model_accessible_files)
+        store = CaseboardStore(run_id="r_rubric", accessible_files=staging.model_accessible_files)
+        hyp = store.add_initial_hypothesis(
+            title="CLI wrapper option handling",
+            vuln_class="CWE-88",
+            origin="sink_radar",
+            planner_tier="high",
+            priority=75,
+            attacker_premise="Caller controls CLI arguments",
+            expected_failure="Option injection in argv list",
+            seed_files=["app/runner.py"],
+            seed_anchors=[AnchorRef(file_path="app/runner.py", line_start=1, line_end=1)],
+        )
+        assert hyp is not None
+
+        captured_prompts: list[str] = []
+
+        def _handler(req: httpx.Request) -> httpx.Response:
+            body = json.loads(req.content)
+            captured_prompts.append(body["messages"][0]["content"])
+            return _tool_reply(
+                [
+                    (
+                        "c1",
+                        TERMINAL_HYPOTHESIS_TOOL,
+                        {
+                            "status": "NEEDS_REVIEW",
+                            "confidence": 0.6,
+                            "verdict_summary": "Needs manual check of option separator.",
+                            "remediation_suggestion": "Insert -- end-of-options separator.",
+                            "evidence": [],
+                            "checklist": [],
+                        },
+                    )
+                ]
+            )
+
+        settings = Settings(
+            strong=[Endpoint(base_url="http://127.0.0.1:9001/v1", model="strong-m")],  # type: ignore[arg-type]
+            cache_path=tmp_path / "cache.db",
+            max_llm_calls=5,
+            max_total_tokens=10_000,
+        )
+        with TieredModelGateway(
+            settings,
+            target=repo,
+            transport=httpx.MockTransport(_handler),
+            sleep=lambda _: None,
+        ) as gw:
+            hyp_budget = ScopedBudgetView(gw.budget, name="H1", max_tokens=5_000, max_calls=5)
+            res = HypothesisInvestigator(gw, EvidenceVerifier()).investigate(
+                store=store,
+                hypothesis=hyp,
+                sandbox=sandbox,
+                repo_fingerprint=staging.repo_fingerprint,
+                rule_bundle_hash="a" * 64,
+                hyp_budget=hyp_budget,
+            )
+        assert res.status == "NEEDS_REVIEW"
+        assert len(captured_prompts) == 1
+        prompt = captured_prompts[0]
+        assert "CWE-88" in prompt
+        assert "shell: true" in prompt
+        assert "shell=False" in prompt
+        assert "end-of-options `--`" in prompt
+        assert "propose_hypothesis" in prompt
+        assert "CVE-" not in prompt
+    finally:
+        staging.cleanup()

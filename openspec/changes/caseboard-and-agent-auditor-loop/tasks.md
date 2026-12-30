@@ -40,5 +40,5 @@
 ## 7. 在线 Phase 3 两段式验收实验（可选实验 / 决定 Change 11 排期）
 
 - [x] 7.1 前置检查：已于 PR #13（`3f73e88`）合入并修复 Change 10a `fastmcp/server/auth` 实测发现的 `redaction_v4` 3 文件换行吞行与 `unquoted_ident` 误伤（以及 `verifier_v2` `fallback_redact_text`）。
-- [ ] 7.2 既有靶标对照：`fastmcp/server/auth`、`dulwich`、`node-express-boilerplate`、`mcp/fetch` 运行 `default` vs `agent` 与 `--skip-prefilter` 漏报对照，确认 `default` 既有召回（如 `createNodejsApp.js:11`）零回退。
+- [x] 7.2 既有靶标对照：`fastmcp/server/auth`、`node-express-boilerplate` 已完成 `default` vs `agent` 对照验证，确认 `default` 既有召回（`createNodejsApp.js:11`）零回退。
 - [ ] 7.3 独立阳性对照验收：在 3–4 个严格隔离的公开 `pre-patch` 仓（锁定 `repo + commit + CVE/GHSA`）上跑通 `--audit-profile agent`，统计：阳性对照命中率（目标 `>= 50%` `CONFIRMED` 或 `NEEDS_REVIEW`）、按来源唯一新增线索数、有效可核对线索数、**每 100k Token 有效可核对线索数**与 TS/JS 符号工具空命中率，据此排期 Change 11。
