@@ -1,0 +1,201 @@
+"""Tests for 0-Token Signal Scorer and Stage 4 HypothesisPlanner."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import httpx
+
+from yasasa.caseboard import CaseboardStore
+from yasasa.config import Endpoint, Settings
+from yasasa.gateway import TieredModelGateway
+from yasasa.models import NormalizedFinding, compute_finding_id
+from yasasa.pipeline.hypothesis_planner import (
+    HypothesisPlanner,
+    compute_priority,
+)
+from yasasa.pipeline.signal_scorer import score_repository_signals
+from yasasa.runner.sink_fallback import FALLBACK_CHECKER_ID
+from yasasa.runner.staging import create_staging_view
+from yasasa.tools import StagingFileSandbox
+
+
+def _finding(
+    idx: int,
+    *,
+    checker_id: str,
+    file_path: str,
+    line: int,
+    cwe: str = "CWE-918:SSRF",
+) -> NormalizedFinding:
+    return NormalizedFinding(
+        finding_id=compute_finding_id(file_path, f"fn_{idx}", file_path, line, cwe),
+        checker_id=checker_id,
+        rule_name=f"rule_{idx}",
+        cwe_tag=cwe,
+        entrypoint_file=file_path,
+        entrypoint_func=f"fn_{idx}",
+        entrypoint_attr="HTTP",
+        sink_file=file_path,
+        sink_line=line,
+        hops=[],
+    )
+
+
+def test_signal_scorer_caps_two_per_directory(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    (repo / "api").mkdir(parents=True)
+    (repo / "worker").mkdir(parents=True)
+    for i in range(8):
+        (repo / "api" / f"route_{i}.py").write_text(
+            "@app.get('/run')\nimport subprocess\nsubprocess.run(cmd)\n", encoding="utf-8"
+        )
+    (repo / "worker" / "job.py").write_text("import os\nos.system(cmd)\n", encoding="utf-8")
+    staging = create_staging_view(repo, excluded_dirs=(), allowed_extensions=(".py",))
+    try:
+        sandbox = StagingFileSandbox(staging.staging_dir, staging.model_accessible_files)
+        signals = score_repository_signals(sandbox, archetype="web_api")
+        api_signals = [s for s in signals if s.file_path.startswith("api/")]
+        worker_signals = [s for s in signals if s.file_path.startswith("worker/")]
+        assert len(api_signals) == 2
+        assert len(worker_signals) == 1
+        assert all(0 <= s.score <= 15 for s in signals)
+    finally:
+        staging.cleanup()
+
+
+def test_priority_formula_and_tie_break() -> None:
+    # critical(70) + yasa(15) + bonus(10) - penalty(0) = 95
+    assert compute_priority("critical", "yasa", signal_bonus=10, same_dir_has_open=False) == 95
+    # Clamped at 100
+    assert compute_priority("critical", "yasa", signal_bonus=15, same_dir_has_open=False) == 100
+    # Same-dir penalty subtracts 5
+    assert compute_priority("high", "sink_radar", signal_bonus=8, same_dir_has_open=True) == 61
+    # Minimum clamp 1
+    assert compute_priority("medium", "agent_map", signal_bonus=0, same_dir_has_open=True) == 30
+
+
+def test_planner_full_attribution_and_below_prefilter_cutoff(tmp_path: Path) -> None:
+    ch_a = [
+        _finding(1, checker_id="taint_flow_python_input", file_path="app/a.py", line=10),
+        _finding(2, checker_id="taint_flow_python_input", file_path="app/b.py", line=20),
+    ]
+    ch_b = [
+        _finding(10 + i, checker_id=FALLBACK_CHECKER_ID, file_path=f"s/f{i}.py", line=10 + i)
+        for i in range(25)
+    ]
+    store = CaseboardStore(run_id="r1")
+
+    plan_json = {
+        "hypotheses": [
+            {
+                "title": "H1",
+                "vuln_class": "CWE-918:SSRF",
+                "origin": "yasa",
+                "planner_tier": "critical",
+                "attacker_premise": "p1",
+                "expected_failure": "e1",
+                "seed_file": "app/a.py",
+                "line_start": 10,
+                "line_end": 12,
+                "source_ids": [f"ch_a:{ch_a[0].finding_id}"],
+            },
+            {
+                "title": "H2",
+                "vuln_class": "CWE-918:SSRF",
+                "origin": "sink_radar",
+                "planner_tier": "high",
+                "attacker_premise": "p2",
+                "expected_failure": "e2",
+                "seed_file": "s/f0.py",
+                "line_start": 10,
+                "line_end": 12,
+                "source_ids": [f"ch_b:{ch_b[0].finding_id}"],
+            },
+        ],
+        "unselected": [
+            {
+                "source_id": f"ch_a:{ch_a[1].finding_id}",
+                "reason": "MERGED",
+                "merged_into_index": 0,
+            }
+        ],
+    }
+
+    def _handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": json.dumps(plan_json)},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 80, "completion_tokens": 80, "total_tokens": 160},
+            },
+        )
+
+    settings = Settings(
+        strong=[Endpoint(base_url="http://127.0.0.1:9001/v1", model="strong-m")],  # type: ignore[arg-type]
+        cache_path=tmp_path / "cache.db",
+        max_llm_calls=5,
+        max_total_tokens=10_000,
+    )
+    with TieredModelGateway(
+        settings,
+        target=tmp_path / "repo",
+        transport=httpx.MockTransport(_handler),
+        sleep=lambda _: None,
+    ) as gw:
+        outcome = HypothesisPlanner(gw).plan(
+            store=store,
+            archetype="web_api",
+            entry_surfaces=(),
+            trust_boundaries=(),
+            findings=[*ch_a, *ch_b],
+            signals=(),
+        )
+    assert not outcome.used_fallback
+    assert len(outcome.enqueued) == 2
+    cutoff = [u for u in outcome.unselected if u.reason == "BELOW_PREFILTER_CUTOFF"]
+    merged = [u for u in outcome.unselected if u.reason == "MERGED"]
+    assert len(cutoff) == 5  # Ch B items 21..25
+    assert len(merged) == 1
+    assert merged[0].merged_into_hypothesis_id == outcome.enqueued[0].id
+
+
+def test_planner_failure_degrades_to_deterministic_top5(tmp_path: Path) -> None:
+    ch_a = [
+        _finding(i, checker_id="taint_flow_python_input", file_path=f"app/f{i}.py", line=5)
+        for i in range(6)
+    ]
+    store = CaseboardStore(run_id="r1")
+
+    def _bad(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, json={"error": "boom"})
+
+    settings = Settings(
+        strong=[Endpoint(base_url="http://127.0.0.1:9001/v1", model="strong-m")],  # type: ignore[arg-type]
+        cache_path=tmp_path / "cache.db",
+        max_llm_calls=5,
+        max_total_tokens=10_000,
+    )
+    with TieredModelGateway(
+        settings,
+        target=tmp_path / "repo",
+        transport=httpx.MockTransport(_bad),
+        sleep=lambda _: None,
+    ) as gw:
+        outcome = HypothesisPlanner(gw).plan(
+            store=store,
+            archetype="web_api",
+            entry_surfaces=(),
+            trust_boundaries=(),
+            findings=ch_a,
+            signals=(),
+        )
+    assert outcome.used_fallback is True
+    assert len(outcome.enqueued) == 5
+    assert any(u.reason == "BELOW_PREFILTER_CUTOFF" for u in outcome.unselected)

@@ -240,17 +240,18 @@ class BoundedAgentLoop[T: BaseModel]:
         def deliver(step_trace: AgentTraceStep, content: str, call_id: str, ordinal: int) -> int:
             trace.append(replace(step_trace, delivered_chars=len(content)))
             messages.append({"role": "tool", "tool_call_id": call_id, "content": content})
-            emit(
-                "observations",
-                turn=step_trace.step_index,
-                ordinal=ordinal,
-                tool_name=step_trace.tool_name,
-                status_code=step_trace.status_code,
-                truncated=step_trace.truncated,
-                reasons=list(step_trace.reasons),
-                delivered_chars=len(content),
-                elapsed_ms=step_trace.elapsed_ms,
-            )
+            if step_trace.tool_name not in cfg.untracked_diagnostic_tools:
+                emit(
+                    "observations",
+                    turn=step_trace.step_index,
+                    ordinal=ordinal,
+                    tool_name=step_trace.tool_name,
+                    status_code=step_trace.status_code,
+                    truncated=step_trace.truncated,
+                    reasons=list(step_trace.reasons),
+                    delivered_chars=len(content),
+                    elapsed_ms=step_trace.elapsed_ms,
+                )
             return len(content)
 
         for step in range(1, cfg.max_steps + 1):

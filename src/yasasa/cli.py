@@ -345,6 +345,15 @@ def execute_audit(
             )
 
     overlay_json = pipeline.last_overlay_json
+    caseboard_report = pipeline.last_caseboard_report
+    if caseboard_report is not None:
+        summary_lines.append(
+            f"Caseboard: archetype={caseboard_report.repo_archetype} | "
+            f"budget={caseboard_report.budget_profile} | "
+            f"hypotheses={len(caseboard_report.hypotheses)} | "
+            f"unselected={len(caseboard_report.unselected_signals)} | "
+            f"early_stopped={caseboard_report.early_stopped}"
+        )
     try:
         rendered = write_reports(
             report,
@@ -362,6 +371,7 @@ def execute_audit(
             if collector
             else None,
             overlay_builder=(lambda: overlay_json) if overlay_json is not None else None,
+            caseboard_builder=(lambda: caseboard_report) if caseboard_report is not None else None,
             elapsed_ms_fn=lambda: _elapsed_ms_since(started_at),
         )
     except ReportWriteError as exc:
@@ -503,6 +513,34 @@ def audit(
         str | None,
         typer.Option("--audit-mode", help="审计模式：agent（默认有界取证）或 single_shot"),
     ] = None,
+    audit_profile: Annotated[
+        str | None,
+        typer.Option(
+            "--audit-profile",
+            help="审计流水线档位：default（发布默认）或 agent（实验性 Caseboard 主循环）",
+        ),
+    ] = None,
+    map_model_tier: Annotated[
+        str | None,
+        typer.Option(
+            "--map-model-tier",
+            help="agent 模式下 Stage 2 MAP 模型层级：strong（默认）或 fast",
+        ),
+    ] = None,
+    enable_falsifier: Annotated[
+        bool | None,
+        typer.Option(
+            "--enable-falsifier/--no-falsifier",
+            help="agent 模式下是否启用配额 B 与 FALSIFIER 反证复核（默认关闭）",
+        ),
+    ] = None,
+    early_stop: Annotated[
+        bool | None,
+        typer.Option(
+            "--early-stop/--no-early-stop",
+            help="agent 模式下是否启用连续 3 个 DISPROVED 早停（默认开启）",
+        ),
+    ] = None,
     critic_max_steps: Annotated[
         int | None, typer.Option("--critic-max-steps", help="单条告警 Agent 最大决策步数（默认 8）")
     ] = None,
@@ -575,6 +613,14 @@ def audit(
         cli_overrides["cache_path"] = cache_path
     if audit_mode is not None:
         cli_overrides["audit_mode"] = audit_mode
+    if audit_profile is not None:
+        cli_overrides["audit_profile"] = audit_profile
+    if map_model_tier is not None:
+        cli_overrides["map_model_tier"] = map_model_tier
+    if enable_falsifier is not None:
+        cli_overrides["enable_falsifier"] = enable_falsifier
+    if early_stop is not None:
+        cli_overrides["early_stop_disproved"] = early_stop
     if critic_max_steps is not None:
         cli_overrides["critic_max_steps"] = critic_max_steps
     if max_tools_per_turn is not None:

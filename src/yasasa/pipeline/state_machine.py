@@ -22,6 +22,8 @@ from ..artifacts import (
     load_playbooks,
     load_rule_bundle,
 )
+from ..caseboard.schemas import CaseboardReport
+from ..caseboard.store import CaseboardStore
 from ..config import Settings
 from ..gateway import (
     BudgetExceededError,
@@ -48,6 +50,7 @@ from ..models import (
     json_sha256,
 )
 from ..recon.agent import BoundedRepoReconAgent, load_recon_playbook
+from ..recon.map_agent import BoundedMapAgent
 from ..recon.merge import merge_rule_overlay
 from ..recon.schemas import (
     RULE_OVERLAY_FILENAME,
@@ -69,7 +72,10 @@ from ..slicer import AstContextSlicer
 from ..tools import StagingFileSandbox
 from ..tools.runtime_memory import DEFAULT_OPTIONS, Counter, RuntimeOptions, SnapshotMemory
 from .agent_critic import BoundedCriticAgent
+from .agent_orchestrator import run_agent_investigation_stages
 from .schemas import CriticResponse, PreFilterResponse
+from .scoped_budget import QuotaAllocation, ScopedBudgetView
+from .signal_scorer import score_repository_signals
 from .verifier import VERIFIER_VERSION, EvidenceVerifier, check_verdict_substance
 
 SCHEMA_VERSION: Literal["1.2-draft", "1.2"] = "1.2"
@@ -175,6 +181,7 @@ class AuditPipeline:
         self.verifier = verifier or EvidenceVerifier(line_tolerance=2)
         self.last_overlay_json: str | None = None
         self.last_overlay_summary: RuleOverlaySummary | None = None
+        self.last_caseboard_report: CaseboardReport | None = None
         self.last_visibility_metrics = VisibilityMetrics()
 
     def _empty_telemetry(self, stage_timings: dict[str, int]) -> RunTelemetry:
@@ -285,7 +292,9 @@ class AuditPipeline:
         stage_timings: dict[str, int] = {}
         self.last_overlay_json = None
         self.last_overlay_summary = RuleOverlaySummary(status="OFF")
+        self.last_caseboard_report = None
         self.last_visibility_metrics = VisibilityMetrics()
+        is_agent_profile = self.settings.audit_profile == "agent"
 
         # --- Stage 1: INIT ---
         t_init = time.monotonic_ns()
@@ -383,8 +392,112 @@ class AuditPipeline:
                 staging.staging_dir, accessible_set, memory=memory, counter=self.read_counter
             )
 
-            # --- Optional Stage 0: RECON (rule_overlay_mode == "auto" and not offline) ---
-            if self.settings.rule_overlay_mode == "auto" and not offline:
+            caseboard_store: CaseboardStore | None = None
+            agent_quota: QuotaAllocation | None = None
+            if is_agent_profile:
+                agent_quota = QuotaAllocation.compute(
+                    total_tokens=self.settings.max_total_tokens,
+                    total_calls=self.settings.max_llm_calls,
+                    enable_falsifier=self.settings.enable_falsifier,
+                )
+                caseboard_store = CaseboardStore(
+                    run_id=run_id,
+                    budget_profile=agent_quota.profile,
+                    accessible_files=accessible_set,
+                )
+
+            # --- Stage 2 MAP (agent profile) OR optional Stage 0 RECON (default profile) ---
+            if is_agent_profile and caseboard_store is not None and agent_quota is not None:
+                t_map = time.monotonic_ns()
+                if not offline:
+                    if gateway is None:
+                        gateway = TieredModelGateway(
+                            self.settings, target=resolved_target, offline=offline
+                        )
+                        owns_gateway = True
+                    caseboard_store._redact_text = gateway.redact_text
+                    try:
+                        recon_pb_text, recon_pb_hash = load_recon_playbook(base_dir=base_dir)
+                    except ArtifactValidationError as exc:
+                        fb_reason = redact_log_text(f"MAP_PLAYBOOK_ERROR: {exc}")[:240]
+                        caseboard_store.set_map_profile(
+                            archetype="mixed", fallback_reason=fb_reason
+                        )
+                        self.last_overlay_summary = RuleOverlaySummary(
+                            status="FALLBACK_BASE",
+                            language=profile.name,
+                            fallback_reason=fb_reason,
+                        )
+                    else:
+                        map_agent = BoundedMapAgent(
+                            gateway,
+                            tier=self.settings.map_model_tier,
+                            max_steps=self.settings.recon_max_steps,
+                            max_readonly_calls_per_turn=self.settings.max_readonly_calls_per_turn,
+                            max_output_tokens=self.settings.max_output_tokens,
+                        )
+                        map_budget = ScopedBudgetView(
+                            gateway.budget,
+                            name="MAP",
+                            max_tokens=agent_quota.map_quota.max_tokens,
+                            max_calls=agent_quota.map_quota.max_calls,
+                        )
+                        with map_budget.bind_gateway(gateway):
+                            map_outcome = map_agent.run(
+                                staging=staging,
+                                sandbox=sandbox,
+                                base_bundle=rule_bundle,
+                                language=profile.name,
+                                playbook_text=recon_pb_text,
+                                playbook_hash=recon_pb_hash,
+                            )
+                        caseboard_store.set_map_profile(
+                            archetype=map_outcome.repo_archetype,
+                            entry_surfaces=map_outcome.entry_surfaces,
+                            trust_boundaries=map_outcome.trust_boundaries,
+                            fallback_reason=map_outcome.fallback_reason,
+                        )
+                        if (
+                            map_outcome.overlay_status in {"APPLIED", "CACHE_HIT"}
+                            and map_outcome.overlay is not None
+                            and not map_outcome.overlay.is_empty()
+                        ):
+                            serialized_overlay = serialize_rule_overlay(map_outcome.overlay)
+                            overlay_temp_dir = Path(tempfile.mkdtemp(prefix="yasa_overlay_"))
+                            (overlay_temp_dir / RULE_OVERLAY_FILENAME).write_text(
+                                serialized_overlay, encoding="utf-8"
+                            )
+                            merge_result = merge_rule_overlay(rule_bundle, map_outcome.overlay)
+                            effective_rule_bundle = merge_result.bundle
+                            active_overlay_hash = merge_result.overlay_hash
+                            self.last_overlay_json = serialized_overlay
+                            self.last_overlay_summary = RuleOverlaySummary(
+                                status=map_outcome.overlay_status,
+                                language=map_outcome.overlay.language,
+                                sources_count=len(map_outcome.overlay.sources),
+                                sinks_count=len(map_outcome.overlay.sinks),
+                                sanitizers_count=len(map_outcome.overlay.sanitizers),
+                                entrypoints_count=len(map_outcome.overlay.entrypoints),
+                                skipped_entrypoints_count=len(merge_result.skipped_entrypoints),
+                                cache_hit=map_outcome.cache_hit,
+                                overlay_hash=merge_result.overlay_hash,
+                                effective_rule_bundle_hash=merge_result.effective_rule_bundle_hash,
+                                model_used=map_outcome.model_used,
+                            )
+                        else:
+                            self.last_overlay_summary = RuleOverlaySummary(
+                                status=map_outcome.overlay_status,
+                                language=profile.name,
+                                cache_hit=map_outcome.cache_hit,
+                                fallback_reason=map_outcome.fallback_reason,
+                                model_used=map_outcome.model_used,
+                            )
+                else:
+                    caseboard_store.set_map_profile(
+                        archetype="mixed", fallback_reason="OFFLINE_MODE"
+                    )
+                stage_timings["MAP"] = _elapsed_ms(t_map)
+            elif self.settings.rule_overlay_mode == "auto" and not offline:
                 t_recon = time.monotonic_ns()
                 if gateway is None:
                     gateway = TieredModelGateway(
@@ -513,6 +626,93 @@ class AuditPipeline:
                     slices_summary=[],
                     verdicts=[],
                     telemetry=self._build_telemetry(gateway, stage_timings),
+                )
+
+            if is_agent_profile and caseboard_store is not None and agent_quota is not None:
+                # Stage 3: 0-Token Signal Scorer + Channel B fallback (unless explicitly off)
+                if self.settings.sink_fallback_mode != "off":
+                    fb_res = scan_deterministic_sink_fallback(
+                        sandbox,
+                        effective_rule_bundle.merged_rules,
+                        target_files=None,
+                        existing_channel_a=findings,
+                        max_candidates=max(self.settings.max_fallback_candidates, 25),
+                    )
+                    if fb_res.findings:
+                        findings.extend(fb_res.findings)
+
+                t_sig = time.monotonic_ns()
+                signals = score_repository_signals(
+                    sandbox, archetype=caseboard_store.repo_archetype
+                )
+                stage_timings["SIGNAL_SCORER"] = _elapsed_ms(t_sig)
+
+                if not offline and gateway is None:
+                    gateway = TieredModelGateway(
+                        self.settings, target=resolved_target, offline=offline
+                    )
+                    owns_gateway = True
+                    caseboard_store._redact_text = gateway.redact_text
+
+                bundle_hash = (
+                    scan_result.rule_manifest or effective_rule_bundle.manifest
+                ).rule_bundle_hash
+                agent_out = run_agent_investigation_stages(
+                    settings=self.settings,
+                    store=caseboard_store,
+                    gateway=gateway,
+                    sandbox=sandbox,
+                    verifier=self.verifier,
+                    repo_fingerprint=staging.repo_fingerprint,
+                    rule_bundle_hash=bundle_hash,
+                    findings=findings,
+                    signals=signals,
+                    quota=agent_quota,
+                    offline=offline,
+                )
+                stage_timings.update(agent_out.stage_timings_ms)
+                self.last_caseboard_report = agent_out.caseboard_report
+
+                t_rep = time.monotonic_ns()
+                tel = self._build_telemetry(
+                    gateway,
+                    stage_timings,
+                    hallucination_rejected_count=sum(
+                        1 for v in agent_out.verdicts if v.hallucination_rejected
+                    ),
+                )
+                final_status: RunStatus = (
+                    "PARTIAL"
+                    if (
+                        scan_status in {"PARTIAL", "TIMED_OUT"}
+                        or tel.budget_tripped
+                        or any(
+                            h.status == "DROPPED_GLOBAL_BUDGET"
+                            for h in agent_out.caseboard_report.hypotheses
+                        )
+                    )
+                    else "COMPLETED"
+                )
+                stage_timings["REPORT"] = _elapsed_ms(t_rep)
+                tel = tel.model_copy(update={"stage_timings_ms": stage_timings})
+                return AuditReport(
+                    schema_version=SCHEMA_VERSION,
+                    audit_mode=self.settings.audit_mode,
+                    run_id=run_id,
+                    created_at=created_at,
+                    app_version=__version__,
+                    yasa_version=diagnostics.yasa_version,
+                    target_repo_name=target_name,
+                    repo_fingerprint=staging.repo_fingerprint,
+                    config_fingerprint=self.settings.config_fingerprint(),
+                    rule_manifest=scan_result.rule_manifest or effective_rule_bundle.manifest,
+                    playbook_hashes=playbooks.hashes,
+                    run_status=final_status,
+                    scan_diagnostics=diagnostics,
+                    findings=agent_out.findings,
+                    slices_summary=[],
+                    verdicts=agent_out.verdicts,
+                    telemetry=tel,
                 )
 
             # --- Channel B: 0-Token deterministic Sink fallback (timeout_only/auto/always/off) ---

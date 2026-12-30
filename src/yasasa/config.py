@@ -34,7 +34,7 @@ _REQUIRED_EXCLUSIONS = (".git", ".yasa-cache")
 _STRICT_INT_KEYS = frozenset(
     {"max_readonly_calls_per_turn", "locator_max_steps", "recon_max_steps"}
 )
-_STRICT_BOOL_KEYS = frozenset({"enable_fast_locator"})
+_STRICT_BOOL_KEYS = frozenset({"enable_fast_locator", "enable_falsifier", "early_stop_disproved"})
 
 
 def _strict_env_value(key: str, value: str) -> int | bool:
@@ -119,6 +119,10 @@ class Settings(BaseSettings):
     max_total_tokens: NonNegativeInt = 100_000
     max_output_tokens: PositiveInt = 2_048
     audit_mode: Literal["single_shot", "agent"] = "agent"
+    audit_profile: Literal["default", "agent"] = "default"
+    map_model_tier: Literal["fast", "strong"] = "strong"
+    enable_falsifier: StrictBool = False
+    early_stop_disproved: StrictBool = True
     critic_max_steps: PositiveInt = 8
     max_readonly_calls_per_turn: Annotated[int, Field(ge=1, le=16), Strict()] = 8
     enable_fast_locator: StrictBool = False

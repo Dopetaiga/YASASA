@@ -643,3 +643,24 @@ def test_eval_public_lazy_config_exports_preserved_and_write_checks_preserved(
     rep = parse_audit_report_json(sample)
     with pytest.raises(ReportWriteError, match="非法输出目录"):
         write_reports(rep, target / "out", target_dir=target)
+
+
+def test_caseboard_schemas_isolated_leaf_import(tmp_path: Path) -> None:
+    blocked = (
+        "yasasa.pipeline",
+        "yasasa.gateway",
+        "yasasa.runner",
+        "yasasa.tools",
+        "yasasa.cli",
+    )
+    script = """
+from yasasa.caseboard import CASEBOARD_SCHEMA_VERSION, CaseboardReport, CaseboardStore
+from yasasa.caseboard.schemas import AnchorRef, HypothesisRecord
+
+assert CASEBOARD_SCHEMA_VERSION == "caseboard_v1"
+rep = CaseboardReport(run_id="0123456789abcdef")
+assert rep.schema_version == "caseboard_v1"
+assert CaseboardStore(run_id="0123456789abcdef").to_report() == rep
+assert AnchorRef is not None and HypothesisRecord is not None
+"""
+    _run_isolated(tmp_path, blocked, script)
