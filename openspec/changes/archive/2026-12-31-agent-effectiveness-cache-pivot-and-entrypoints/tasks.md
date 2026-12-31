@@ -36,9 +36,9 @@
 
 ## 7. 扩样锁定 `pre-patch` 阳性对照在线实验（可选实验 / 晋升门禁）
 
-- [ ] 7.1 锁定 6–8 个 Python + JS/TS 公开漏洞仓库的 `pre-patch` SHA（含既有 `starlette`、`gitpython`、`simple_git`，`unclecode/crawl4ai` 的 `deploy/docker` 子目录，以及 2–4 个独立 Web/CLI 样本），仅作临时目录只读浅克隆且不向 CLI/Prompt 注入 CVE/函数名/diff。
-- [ ] 7.2 在 `crawl4ai/deploy/docker` 上运行 `--audit-profile agent --rule-overlay auto` 的 `--no-overlay-entrypoints` vs `--overlay-entrypoints` A/B 对照，核查 `mcp_bridge.py:75` 的 `entrypoints_count`、`skipped_entrypoints_count`、YASA Channel A 命中及 `runtime_diagnostics.json` 合规性。
-- [ ] 7.3 对全部 6–8 仓执行冷跑 + 暖跑（独立临时 `cache_path`），汇总总体命中率、直接锚点命中率、`pivots` 数量与有效性、暖跑缓存节省率、`valid_verifiable_leads_per_100k_tokens`、`read_symbol_definition` 截断率与空命中率；核验全部产出满足脱敏零泄漏与 `pgrep -a yasa` 为空，并形成对照报告（仅在满足 `design.md` 全部晋升门禁后才另案讨论切换 `--audit-profile` 默认值）。
+- [x] 7.1 锁定 6–8 个 Python + JS/TS 公开漏洞仓库的 `pre-patch` SHA（含既有 `starlette`、`gitpython`、`simple_git`，`unclecode/crawl4ai` 的 `deploy/docker` 子目录，以及 2–4 个独立 Web/CLI 样本），仅作临时目录只读浅克隆且不向 CLI/Prompt 注入 CVE/函数名/diff。
+- [x] 7.2 在 `crawl4ai/deploy/docker` 上运行 `--audit-profile agent --rule-overlay auto` 的 `--no-overlay-entrypoints` vs `--overlay-entrypoints` A/B 对照，核查 `mcp_bridge.py:75` 的 `entrypoints_count`、`skipped_entrypoints_count`、YASA Channel A 命中及 `runtime_diagnostics.json` 合规性。
+- [x] 7.3 对全部 6–8 仓执行冷跑 + 暖跑（独立临时 `cache_path`），汇总总体命中率、直接锚点命中率、`pivots` 数量与有效性、暖跑缓存节省率、`valid_verifiable_leads_per_100k_tokens`、`read_symbol_definition` 截断率与空命中率；核验全部产出满足脱敏零泄漏与 `pgrep -a yasa` 为空，并形成对照报告（仅在满足 `design.md` 全部晋升门禁后才另案讨论切换 `--audit-profile` 默认值）。
 
 ## Workflow follow-up
 
