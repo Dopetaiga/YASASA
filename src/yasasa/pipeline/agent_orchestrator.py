@@ -212,6 +212,9 @@ def run_agent_investigation_stages(
                 signals=signals,
                 offline=offline,
                 max_output_tokens=settings.max_output_tokens,
+                repo_fingerprint=repo_fingerprint,
+                rule_bundle_hash=rule_bundle_hash,
+                include_entrypoints=settings.rule_overlay_include_entrypoints,
             )
     else:
         planner_outcome = planner.plan(

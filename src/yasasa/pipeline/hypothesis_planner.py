@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import PurePosixPath
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -28,15 +29,32 @@ from ..caseboard.schemas import (
     UnselectedSignal,
 )
 from ..caseboard.store import CaseboardStore
-from ..gateway import ModelGatewayError, SchemaValidationFailedError, TieredModelGateway
+from ..gateway import (
+    CacheContext,
+    ModelGatewayError,
+    SchemaValidationFailedError,
+    TieredModelGateway,
+)
+from ..gateway.budget import Usage
 from ..gateway.errors import BudgetExceededError
-from ..models import NormalizedFinding
+from ..models import NormalizedFinding, combined_sha256
 from ..runner.sink_fallback import FALLBACK_CHECKER_ID
-from ..security import RedactionError, redact_log_text
+from ..runner.staging import ACCESS_POLICY_VERSION
+from ..security import (
+    REDACTION_POLICY_VERSION,
+    RedactionError,
+    contains_unredacted_credential,
+    redact_log_text,
+)
+from ..tools import TOOL_IMPL_VERSION
 from .signal_scorer import SignalCandidate
 
 TOP_CHANNEL_B_FOR_PLANNER = 20
 INSTRUMENTED_ORIGIN_FLOOR = 2
+HYPOTHESIS_PLANNER_PLAYBOOK_VERSION = "hypothesis_planner_v1"
+HYPOTHESIS_PLAN_CACHE_SCHEMA_VERSION: Literal["hypothesis_plan_cache_v1"] = (
+    "hypothesis_plan_cache_v1"
+)
 _INSTRUMENTED_SOURCES: frozenset[str] = frozenset({"yasa", "sink_radar"})
 
 _TIER_BASE: dict[PlannerTier, int] = {
@@ -121,6 +139,15 @@ class HypothesisPlanResponse(BaseModel):
     unselected: list[UnselectedAttribution] = Field(default_factory=list)
 
 
+class CachedHypothesisPlan(BaseModel):
+    """Strictly validated replayable raw planner output (post-processing always re-runs)."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
+
+    schema_version: Literal["hypothesis_plan_cache_v1"] = HYPOTHESIS_PLAN_CACHE_SCHEMA_VERSION
+    plan: HypothesisPlanResponse
+
+
 @dataclass(frozen=True, slots=True)
 class PlannerOutcome:
     """Result of running HypothesisPlanner (with deterministic fallback metadata)."""
@@ -130,6 +157,56 @@ class PlannerOutcome:
     used_fallback: bool = False
     fallback_reason: str | None = None
     budget_tripped: bool = False
+    cache_hit: bool = False
+
+
+def build_hypothesis_plan_cache_key(
+    gateway: TieredModelGateway,
+    *,
+    repo_fingerprint: str | None,
+    rule_bundle_hash: str | None,
+    prompt: str,
+    max_output_tokens: int | None,
+    include_entrypoints: bool = False,
+) -> tuple[str | None, str | None]:
+    """Compute a strict cache key for Stage 4 HYPOTHESIZE raw planner responses."""
+    if not repo_fingerprint or not rule_bundle_hash:
+        return None, None
+    routes = gateway.routes_for_tier("strong")
+    if not routes:
+        return None, None
+    primary = routes[0]
+    ep_identity = gateway.endpoint_identity(primary)
+    model_label = gateway.redact_text(primary.model, track_stats=False)
+    cache_ctx = CacheContext(
+        repo_fingerprint=repo_fingerprint,
+        rule_bundle_hash=rule_bundle_hash,
+        finding_id=HYPOTHESIS_PLAN_CACHE_SCHEMA_VERSION,
+        stage="HYPOTHESIZE",
+        playbook_hash=hashlib.sha256(
+            HYPOTHESIS_PLANNER_PLAYBOOK_VERSION.encode("utf-8")
+        ).hexdigest(),
+        schema_version=HYPOTHESIS_PLAN_CACHE_SCHEMA_VERSION,
+    )
+    redacted_messages = [
+        {"role": "user", "content": gateway.redact_text(prompt, track_stats=False)}
+    ]
+    hash_parts: list[Any] = [
+        HYPOTHESIS_PLAN_CACHE_SCHEMA_VERSION,
+        ep_identity,
+        ACCESS_POLICY_VERSION,
+        REDACTION_POLICY_VERSION,
+        TOOL_IMPL_VERSION,
+        MAX_INITIAL_HYPOTHESES,
+        INSTRUMENTED_ORIGIN_FLOOR,
+        gateway.effective_output_limit(max_output_tokens),
+        0.0,
+        primary.reasoning_effort,
+        redacted_messages,
+    ]
+    if include_entrypoints:
+        hash_parts.append({"include_entrypoints": True})
+    return cache_ctx.key(ep_identity, combined_sha256(*hash_parts)), model_label
 
 
 @dataclass(frozen=True, slots=True)
@@ -260,13 +337,28 @@ def _deterministic_fallback_plan(
             )
             continue
 
+        val_path, path_err, _ = validate_accessible_repo_path(
+            item.file_path, store.accessible_files
+        )
+        if path_err is not None or val_path is None:
+            unselected.append(
+                UnselectedSignal(
+                    source=item.source,
+                    file_path=item.file_path,
+                    line_start=item.line_start,
+                    vuln_class=item.vuln_class[:64],
+                    reason="LOW_RISK",
+                )
+            )
+            continue
+
         origin: HypothesisOrigin = (
             "yasa"
             if item.source == "yasa"
             else ("sink_radar" if item.source == "sink_radar" else "agent_map")
         )
         tier: PlannerTier = "high" if item.source == "yasa" else "medium"
-        pdir = _parent_dir(item.file_path)
+        pdir = _parent_dir(val_path)
         prio = compute_priority(
             tier,
             origin,
@@ -274,17 +366,17 @@ def _deterministic_fallback_plan(
             same_dir_has_open=(pdir in seen_dirs),
         )
         rec = store.add_initial_hypothesis(
-            title=f"Investigate {item.vuln_class} in {item.file_path}"[:160],
+            title=f"Investigate {item.vuln_class} in {val_path}"[:160],
             vuln_class=item.vuln_class[:64],
             origin=origin,
             planner_tier=tier,
             priority=prio,
-            attacker_premise=f"Untrusted input may reach {item.file_path}:{item.line_start}",
+            attacker_premise=f"Untrusted input may reach {val_path}:{item.line_start}",
             expected_failure=f"Missing validation or authorization leads to {item.vuln_class}",
-            seed_files=[item.file_path],
+            seed_files=[val_path],
             seed_anchors=[
                 AnchorRef(
-                    file_path=item.file_path,
+                    file_path=val_path,
                     line_start=item.line_start,
                     line_end=max(item.line_start, item.line_end),
                     symbol=item.symbol,
@@ -345,6 +437,9 @@ class HypothesisPlanner:
         signals: Sequence[SignalCandidate],
         offline: bool = False,
         max_output_tokens: int | None = None,
+        repo_fingerprint: str | None = None,
+        rule_bundle_hash: str | None = None,
+        include_entrypoints: bool = False,
     ) -> PlannerOutcome:
         """Produce <=5 prioritized depth=0 hypotheses and attribute all unselected signals."""
         items, cutoff_unselected = _build_planner_inputs(findings, signals)
@@ -397,6 +492,44 @@ class HypothesisPlanner:
             "Respond strictly matching the HypothesisPlanResponse JSON schema."
         )
 
+        # RedactionError propagates Fail-Closed — never caught here!
+        cache_key, primary_model = build_hypothesis_plan_cache_key(
+            self.gateway,
+            repo_fingerprint=repo_fingerprint,
+            rule_bundle_hash=rule_bundle_hash,
+            prompt=prompt,
+            max_output_tokens=max_output_tokens,
+            include_entrypoints=include_entrypoints,
+        )
+        if cache_key is not None and primary_model is not None:
+            cached = self.gateway.cache.get(
+                cache_key, CachedHypothesisPlan, primary_model, stage="OTHER"
+            )
+            if cached is not None:
+                cached_plan = cached.data.plan
+                has_invalid_seed = any(
+                    validate_accessible_repo_path(d.seed_file, store.accessible_files)[1]
+                    is not None
+                    for d in cached_plan.hypotheses[:MAX_INITIAL_HYPOTHESES]
+                )
+                if has_invalid_seed or contains_unredacted_credential(
+                    cached.data.model_dump_json()
+                ):
+                    self.gateway.cache.exclude("OTHER")
+                    return _deterministic_fallback_plan(
+                        store,
+                        items,
+                        cutoff_unselected,
+                        reason="CACHE_REVERIFY_FAILED",
+                    )
+                return self._apply_plan_response(
+                    store,
+                    items,
+                    cutoff_unselected,
+                    cached_plan,
+                    cache_hit=True,
+                )
+
         try:
             resp = self.gateway.call_structured(
                 "strong",
@@ -410,6 +543,7 @@ class HypothesisPlanner:
         except RedactionError:
             raise
         except BudgetExceededError as exc:
+            self.gateway.cache.exclude("OTHER")
             return _deterministic_fallback_plan(
                 store,
                 items,
@@ -418,6 +552,7 @@ class HypothesisPlanner:
                 budget_tripped=True,
             )
         except (ModelGatewayError, SchemaValidationFailedError, ValidationError, ValueError) as exc:
+            self.gateway.cache.exclude("OTHER")
             return _deterministic_fallback_plan(
                 store,
                 items,
@@ -426,6 +561,69 @@ class HypothesisPlanner:
             )
 
         plan_data = resp.data
+        effective_plan = plan_data
+        used_mixed = bool(getattr(resp, "mixed_model", False))
+        has_invalid_seed = any(
+            validate_accessible_repo_path(d.seed_file, store.accessible_files)[1] is not None
+            for d in plan_data.hypotheses[:MAX_INITIAL_HYPOTHESES]
+        )
+        if (
+            cache_key is not None
+            and not resp.used_fallback
+            and not used_mixed
+            and not has_invalid_seed
+        ):
+            try:
+                cached_obj = CachedHypothesisPlan(plan=plan_data)
+                raw_json = json.dumps(
+                    cached_obj.model_dump(mode="json"),
+                    ensure_ascii=False,
+                    sort_keys=True,
+                )
+                clean_json = self.gateway.redact_json_text(raw_json)
+                if contains_unredacted_credential(clean_json):
+                    raise RedactionError("Unredacted credential detected in hypothesis plan cache")
+                validated_obj = CachedHypothesisPlan.model_validate_json(clean_json, strict=True)
+                effective_plan = validated_obj.plan
+                self.gateway.cache.store_validated(
+                    cache_key,
+                    validated_obj.model_dump_json(),
+                    Usage(
+                        resp.prompt_tokens,
+                        resp.completion_tokens,
+                        resp.total_tokens,
+                        resp.usage_estimated,
+                    ),
+                    stage="OTHER",
+                )
+            except RedactionError:
+                raise
+            except (ValidationError, ValueError) as error:
+                if isinstance(error, ValidationError):
+                    self.gateway.cache.invalid_write("OTHER", error)
+                else:
+                    self.gateway.cache.exclude("OTHER")
+        else:
+            self.gateway.cache.exclude("OTHER")
+
+        return self._apply_plan_response(
+            store,
+            items,
+            cutoff_unselected,
+            effective_plan,
+            cache_hit=False,
+        )
+
+    @staticmethod
+    def _apply_plan_response(
+        store: CaseboardStore,
+        items: Sequence[_InputSignalItem],
+        cutoff_unselected: Sequence[UnselectedSignal],
+        plan_data: HypothesisPlanResponse,
+        *,
+        cache_hit: bool,
+    ) -> PlannerOutcome:
+        local_cutoff = list(cutoff_unselected)
         items_by_id = {item.source_id: item for item in items}
         signal_bonus_by_file: dict[str, int] = {}
         for item in items:
@@ -465,7 +663,7 @@ class HypothesisPlanner:
                     if sid in items_by_id and sid not in accounted_ids:
                         accounted_ids.add(sid)
                         item = items_by_id[sid]
-                        cutoff_unselected.append(
+                        local_cutoff.append(
                             UnselectedSignal(
                                 source=item.source,
                                 file_path=item.file_path,
@@ -667,7 +865,7 @@ class HypothesisPlanner:
                         return rec.id
             return None
 
-        unselected: list[UnselectedSignal] = [*cutoff_unselected, *bumped_unselected]
+        unselected: list[UnselectedSignal] = [*local_cutoff, *bumped_unselected]
         for attr in plan_data.unselected:
             item = items_by_id.get(attr.source_id)
             if item is None or attr.source_id in accounted_ids:
@@ -719,4 +917,5 @@ class HypothesisPlanner:
             enqueued=tuple(enqueued),
             unselected=tuple(unselected),
             used_fallback=False,
+            cache_hit=cache_hit,
         )

@@ -504,3 +504,448 @@ def test_planner_origin_floor_reserves_up_to_two_instrumented_slots(tmp_path: Pa
         if u.file_path.startswith("lib/heuristic_") and u.reason == "BELOW_PREFILTER_CUTOFF"
     ]
     assert len(bumped) == 2
+
+
+def test_planner_cache_cold_store_and_warm_hit_zero_http(tmp_path: Path) -> None:
+    from yasasa.runtime_diagnostics import DiagnosticsCollector, capture
+
+    ch_a = [
+        _finding(1, checker_id="taint_flow_python_input", file_path="app/a.py", line=10),
+        _finding(2, checker_id="taint_flow_python_input", file_path="app/b.py", line=20),
+    ]
+    plan_json = {
+        "hypotheses": [
+            {
+                "title": "SSRF in app/a.py",
+                "vuln_class": "CWE-918:SSRF",
+                "origin": "yasa",
+                "planner_tier": "critical",
+                "attacker_premise": "User URL reaches outbound request",
+                "expected_failure": "Missing host allowlist",
+                "seed_file": "app/a.py",
+                "line_start": 10,
+                "line_end": 12,
+                "source_ids": [f"ch_a:{ch_a[0].finding_id}"],
+            }
+        ],
+        "unselected": [
+            {
+                "source_id": f"ch_a:{ch_a[1].finding_id}",
+                "reason": "LOW_RISK",
+                "merged_into_index": None,
+            }
+        ],
+    }
+
+    http_calls = 0
+
+    def _handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal http_calls
+        http_calls += 1
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": json.dumps(plan_json)},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 60, "completion_tokens": 50, "total_tokens": 110},
+            },
+        )
+
+    cache_path = tmp_path / "planner_cache.db"
+    settings = Settings(
+        strong=[Endpoint(base_url="http://127.0.0.1:9001/v1", model="strong-m")],  # type: ignore[arg-type]
+        cache_path=cache_path,
+        max_llm_calls=10,
+        max_total_tokens=20_000,
+    )
+
+    cold_diag = DiagnosticsCollector("audit")
+    with (
+        capture(cold_diag),
+        TieredModelGateway(
+            settings,
+            target=tmp_path / "repo",
+            transport=httpx.MockTransport(_handler),
+            sleep=lambda _: None,
+        ) as gw_cold,
+    ):
+        cold_store = CaseboardStore(run_id="cold", accessible_files=["app/a.py", "app/b.py"])
+        cold_out = HypothesisPlanner(gw_cold).plan(
+            store=cold_store,
+            archetype="web_api",
+            entry_surfaces=(),
+            trust_boundaries=(),
+            findings=ch_a,
+            signals=(),
+            repo_fingerprint="r" * 64,
+            rule_bundle_hash="b" * 64,
+        )
+
+    assert cold_out.used_fallback is False
+    assert cold_out.cache_hit is False
+    assert http_calls == 1
+    assert any(e.stage == "OTHER" and e.event == "MISS" for e in cold_diag.records["cache_events"])
+    assert any(
+        e.stage == "OTHER" and e.event == "STORED" for e in cold_diag.records["cache_events"]
+    )
+
+    warm_diag = DiagnosticsCollector("audit")
+    with (
+        capture(warm_diag),
+        TieredModelGateway(
+            settings,
+            target=tmp_path / "repo",
+            transport=httpx.MockTransport(_handler),
+            sleep=lambda _: None,
+        ) as gw_warm,
+    ):
+        warm_store = CaseboardStore(run_id="warm", accessible_files=["app/a.py", "app/b.py"])
+        warm_out = HypothesisPlanner(gw_warm).plan(
+            store=warm_store,
+            archetype="web_api",
+            entry_surfaces=(),
+            trust_boundaries=(),
+            findings=ch_a,
+            signals=(),
+            repo_fingerprint="r" * 64,
+            rule_bundle_hash="b" * 64,
+        )
+
+    assert warm_out.used_fallback is False
+    assert warm_out.cache_hit is True
+    assert http_calls == 1  # zero extra HTTP calls on warm replay
+    assert any(e.stage == "OTHER" and e.event == "HIT" for e in warm_diag.records["cache_events"])
+    assert [(h.id, h.title, h.priority, h.attacker_premise) for h in warm_out.enqueued] == [
+        (h.id, h.title, h.priority, h.attacker_premise) for h in cold_out.enqueued
+    ]
+
+
+def test_planner_cache_revalidates_accessible_paths_on_hit(tmp_path: Path) -> None:
+    ch_a = [_finding(1, checker_id="taint_flow_python_input", file_path="app/a.py", line=10)]
+    plan_json = {
+        "hypotheses": [
+            {
+                "title": "SSRF in app/a.py",
+                "vuln_class": "CWE-918:SSRF",
+                "origin": "yasa",
+                "planner_tier": "critical",
+                "attacker_premise": "p",
+                "expected_failure": "e",
+                "seed_file": "app/a.py",
+                "line_start": 10,
+                "line_end": 12,
+                "source_ids": [f"ch_a:{ch_a[0].finding_id}"],
+            }
+        ],
+        "unselected": [],
+    }
+
+    def _handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": json.dumps(plan_json)},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 40, "completion_tokens": 40, "total_tokens": 80},
+            },
+        )
+
+    settings = Settings(
+        strong=[Endpoint(base_url="http://127.0.0.1:9001/v1", model="strong-m")],  # type: ignore[arg-type]
+        cache_path=tmp_path / "reval.db",
+        max_llm_calls=5,
+        max_total_tokens=10_000,
+    )
+    with TieredModelGateway(
+        settings,
+        target=tmp_path / "repo",
+        transport=httpx.MockTransport(_handler),
+        sleep=lambda _: None,
+    ) as gw:
+        store_cold = CaseboardStore(run_id="cold", accessible_files=["app/a.py"])
+        cold_out = HypothesisPlanner(gw).plan(
+            store=store_cold,
+            archetype="web_api",
+            entry_surfaces=(),
+            trust_boundaries=(),
+            findings=ch_a,
+            signals=(),
+            repo_fingerprint="r" * 64,
+            rule_bundle_hash="b" * 64,
+        )
+        assert cold_out.cache_hit is False
+
+        # Warm replay where app/a.py is no longer accessible -> must reject cached entry
+        store_warm = CaseboardStore(run_id="warm", accessible_files=["app/other.py"])
+        warm_out = HypothesisPlanner(gw).plan(
+            store=store_warm,
+            archetype="web_api",
+            entry_surfaces=(),
+            trust_boundaries=(),
+            findings=ch_a,
+            signals=(),
+            repo_fingerprint="r" * 64,
+            rule_bundle_hash="b" * 64,
+        )
+        assert warm_out.cache_hit is False
+        assert warm_out.used_fallback is True
+        assert warm_out.fallback_reason == "CACHE_REVERIFY_FAILED"
+        assert gw.cache.excluded >= 1
+
+
+def test_planner_cache_excludes_fallback_endpoint_and_invalid_seed(tmp_path: Path) -> None:
+    ch_a = [_finding(1, checker_id="taint_flow_python_input", file_path="app/a.py", line=10)]
+    valid_plan = {
+        "hypotheses": [
+            {
+                "title": "SSRF",
+                "vuln_class": "CWE-918:SSRF",
+                "origin": "yasa",
+                "planner_tier": "critical",
+                "attacker_premise": "p",
+                "expected_failure": "e",
+                "seed_file": "app/a.py",
+                "line_start": 10,
+                "line_end": 12,
+                "source_ids": [f"ch_a:{ch_a[0].finding_id}"],
+            }
+        ],
+        "unselected": [],
+    }
+    calls = 0
+
+    def _fallback_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if "9001" in str(req.url):
+            return httpx.Response(500, json={"error": "primary down"})
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": json.dumps(valid_plan)},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 30, "completion_tokens": 30, "total_tokens": 60},
+            },
+        )
+
+    settings_fb = Settings(
+        strong=[
+            Endpoint(base_url="http://127.0.0.1:9001/v1", model="primary-m"),  # type: ignore[arg-type]
+            Endpoint(base_url="http://127.0.0.1:9002/v1", model="backup-m"),  # type: ignore[arg-type]
+        ],
+        cache_path=tmp_path / "fb.db",
+        max_llm_calls=10,
+        max_total_tokens=20_000,
+    )
+    with TieredModelGateway(
+        settings_fb,
+        target=tmp_path / "repo",
+        transport=httpx.MockTransport(_fallback_handler),
+        sleep=lambda _: None,
+    ) as gw_fb:
+        out1 = HypothesisPlanner(gw_fb).plan(
+            store=CaseboardStore(run_id="fb1", accessible_files=["app/a.py"]),
+            archetype="web_api",
+            entry_surfaces=(),
+            trust_boundaries=(),
+            findings=ch_a,
+            signals=(),
+            repo_fingerprint="r" * 64,
+            rule_bundle_hash="b" * 64,
+        )
+        assert out1.used_fallback is False
+        assert out1.cache_hit is False
+        assert gw_fb.cache.excluded == 1
+        first_calls = calls
+
+        out2 = HypothesisPlanner(gw_fb).plan(
+            store=CaseboardStore(run_id="fb2", accessible_files=["app/a.py"]),
+            archetype="web_api",
+            entry_surfaces=(),
+            trust_boundaries=(),
+            findings=ch_a,
+            signals=(),
+            repo_fingerprint="r" * 64,
+            rule_bundle_hash="b" * 64,
+        )
+        assert out2.cache_hit is False
+        assert calls > first_calls
+
+    # Invalid seed_file in cold response must also be excluded from cache
+    bad_seed_plan = {
+        "hypotheses": [
+            {
+                "title": "Traversal",
+                "vuln_class": "CWE-22",
+                "origin": "yasa",
+                "planner_tier": "high",
+                "attacker_premise": "p",
+                "expected_failure": "e",
+                "seed_file": "../../etc/passwd",
+                "line_start": 1,
+                "line_end": 1,
+                "source_ids": [f"ch_a:{ch_a[0].finding_id}"],
+            }
+        ],
+        "unselected": [],
+    }
+    settings_bad = Settings(
+        strong=[Endpoint(base_url="http://127.0.0.1:9001/v1", model="strong-m")],  # type: ignore[arg-type]
+        cache_path=tmp_path / "bad_seed.db",
+        max_llm_calls=5,
+        max_total_tokens=10_000,
+    )
+    with TieredModelGateway(
+        settings_bad,
+        target=tmp_path / "repo",
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {"role": "assistant", "content": json.dumps(bad_seed_plan)},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 20, "total_tokens": 40},
+                },
+            )
+        ),
+        sleep=lambda _: None,
+    ) as gw_bad:
+        HypothesisPlanner(gw_bad).plan(
+            store=CaseboardStore(run_id="bad1", accessible_files=["app/a.py"]),
+            archetype="web_api",
+            entry_surfaces=(),
+            trust_boundaries=(),
+            findings=ch_a,
+            signals=(),
+            repo_fingerprint="r" * 64,
+            rule_bundle_hash="b" * 64,
+        )
+        assert gw_bad.cache.excluded == 1
+
+
+def test_planner_cache_redaction_error_propagates_fail_closed(tmp_path: Path) -> None:
+    import pytest
+
+    from yasasa.security import RedactionError
+
+    ch_a = [_finding(1, checker_id="taint_flow_python_input", file_path="app/a.py", line=10)]
+    plan_json = {
+        "hypotheses": [
+            {
+                "title": "SSRF",
+                "vuln_class": "CWE-918:SSRF",
+                "origin": "yasa",
+                "planner_tier": "critical",
+                "attacker_premise": "p",
+                "expected_failure": "e",
+                "seed_file": "app/a.py",
+                "line_start": 10,
+                "line_end": 12,
+                "source_ids": [f"ch_a:{ch_a[0].finding_id}"],
+            }
+        ],
+        "unselected": [],
+    }
+    settings = Settings(
+        strong=[Endpoint(base_url="http://127.0.0.1:9001/v1", model="strong-m")],  # type: ignore[arg-type]
+        cache_path=tmp_path / "redact.db",
+        max_llm_calls=5,
+        max_total_tokens=10_000,
+    )
+    with TieredModelGateway(
+        settings,
+        target=tmp_path / "repo",
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {"role": "assistant", "content": json.dumps(plan_json)},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 20, "total_tokens": 40},
+                },
+            )
+        ),
+        sleep=lambda _: None,
+    ) as gw:
+        orig_redact_json = gw.redact_json_text
+
+        def _boom(_text: str) -> str:
+            raise RedactionError("forced redaction failure")
+
+        gw.redact_json_text = _boom  # type: ignore[method-assign]
+        try:
+            with pytest.raises(RedactionError, match="forced redaction failure"):
+                HypothesisPlanner(gw).plan(
+                    store=CaseboardStore(run_id="red", accessible_files=["app/a.py"]),
+                    archetype="web_api",
+                    entry_surfaces=(),
+                    trust_boundaries=(),
+                    findings=ch_a,
+                    signals=(),
+                    repo_fingerprint="r" * 64,
+                    rule_bundle_hash="b" * 64,
+                )
+        finally:
+            gw.redact_json_text = orig_redact_json  # type: ignore[method-assign]
+
+
+def test_planner_cache_key_isolation(tmp_path: Path) -> None:
+    from yasasa.pipeline.hypothesis_planner import build_hypothesis_plan_cache_key
+
+    settings = Settings(
+        strong=[Endpoint(base_url="http://127.0.0.1:9001/v1", model="strong-m")],  # type: ignore[arg-type]
+        cache_path=tmp_path / "keys.db",
+    )
+    with TieredModelGateway(
+        settings,
+        target=tmp_path / "repo",
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200)),
+        sleep=lambda _: None,
+    ) as gw:
+        k_base, _ = build_hypothesis_plan_cache_key(
+            gw,
+            repo_fingerprint="r" * 64,
+            rule_bundle_hash="b" * 64,
+            prompt="hello",
+            max_output_tokens=2048,
+            include_entrypoints=False,
+        )
+        k_ep, _ = build_hypothesis_plan_cache_key(
+            gw,
+            repo_fingerprint="r" * 64,
+            rule_bundle_hash="b" * 64,
+            prompt="hello",
+            max_output_tokens=2048,
+            include_entrypoints=True,
+        )
+        k_rule, _ = build_hypothesis_plan_cache_key(
+            gw,
+            repo_fingerprint="r" * 64,
+            rule_bundle_hash="c" * 64,
+            prompt="hello",
+            max_output_tokens=2048,
+            include_entrypoints=False,
+        )
+        assert k_base is not None
+        assert k_base != k_ep
+        assert k_base != k_rule
