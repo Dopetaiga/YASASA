@@ -238,3 +238,120 @@ def test_default_write_reports_emits_no_caseboard_and_redaction_error_propagates
     monkeypatch.setattr(Redactor, "json_text", _boom)
     with pytest.raises(RedactionError):
         write_caseboard_sidecars(CaseboardReport(run_id="r1"), tmp_path / "fail_out")
+
+
+def test_review_queue_header_shows_dropped_early_stop_and_excludes_from_items(
+    tmp_path: Path,
+) -> None:
+    store = CaseboardStore(run_id="1234567890abcdef")
+    for idx in range(2):
+        h = store.add_initial_hypothesis(
+            title=f"Early stop victim {idx}",
+            vuln_class="CWE-78",
+            origin="yasa",
+            planner_tier="medium",
+            priority=50 - idx,
+            attacker_premise="p",
+            expected_failure="e",
+            seed_files=[f"app/e{idx}.py"],
+            seed_anchors=[AnchorRef(file_path=f"app/e{idx}.py", line_start=1, line_end=1)],
+        )
+        assert h is not None
+    store.mark_early_stopped("Stopped after 3 consecutive DISPROVED hypotheses")
+    assert store.mark_remaining_early_stop_dropped("Stopped after 3 consecutive DISPROVED") == 2
+
+    cb_path, rq_path = write_caseboard_sidecars(store.to_report(), tmp_path / "es_out")
+    cb_text = cb_path.read_text(encoding="utf-8")
+    rq_text = rq_path.read_text(encoding="utf-8")
+    assert '"DROPPED_EARLY_STOP"' in cb_text
+    assert "Dropped (Early Stop): 2" in rq_text
+    assert "Early stop victim" not in rq_text
+
+    # AuditReport 1.2 mapping excludes DROPPED_EARLY_STOP and preserves cache_hit=True on active
+    h_act = store.add_initial_hypothesis(
+        title="Active cached item",
+        vuln_class="CWE-22",
+        origin="yasa",
+        planner_tier="high",
+        priority=80,
+        attacker_premise="p",
+        expected_failure="e",
+        seed_files=["app/ok.py"],
+        seed_anchors=[AnchorRef(file_path="app/ok.py", line_start=1, line_end=1)],
+    )
+    assert h_act is not None
+    findings, verdicts = map_active_results_to_audit_entries(
+        store,
+        [
+            HypothesisInvestigationResult(
+                hypothesis_id=h_act.id,
+                status="CONFIRMED",
+                confidence=0.9,
+                verdict_summary="Cached verified issue",
+                remediation_suggestion="Validate path.",
+                model_used="strong-m",
+                evidence=[],
+                verification_status="PASSED",
+                cache_hit=True,
+            ),
+            HypothesisInvestigationResult(
+                hypothesis_id=store.hypotheses[0].id,
+                status="DROPPED_GLOBAL_BUDGET",
+            ),
+        ],
+    )
+    assert len(findings) == 1
+    assert verdicts[0].cache_hit is True
+
+
+def test_cli_caseboard_summary_includes_dropped_early_stop_and_pivots(tmp_path: Path) -> None:
+    import sys
+
+    from typer.testing import CliRunner
+
+    from yasasa.cli import app, execute_audit
+
+    repo = tmp_path / "repo"
+    (repo / "app").mkdir(parents=True)
+    (repo / "app" / "main.py").write_text("x = 1\n", encoding="utf-8")
+
+    # Verify tri-state CLI flags parse cleanly via Typer (offline mode)
+    import re
+
+    runner = CliRunner()
+    res = runner.invoke(
+        app,
+        ["audit", "--help"],
+        env={"COLUMNS": "140", "NO_COLOR": "1"},
+    )
+    assert res.exit_code == 0
+    plain_help = re.sub(r"\x1b\[[0-9;]*m", "", res.output)
+    assert "--overlay-entrypoints" in plain_help
+    assert "--no-overlay-entrypoints" in plain_help
+
+    def _fake_cmd(_s: Path, _r: Path, rep_dir: Path) -> list[str]:
+        sarif = '{"version":"2.1.0","runs":[{"results":[]}]}'
+        summary = '{"filesScanned":1,"entrypointsCount":0,"sourcesCount":0,"sinksCount":0}'
+        script = (
+            "import pathlib, sys; d = pathlib.Path(sys.argv[1]); "
+            "d.mkdir(parents=True, exist_ok=True); "
+            f"(d / 'report.sarif').write_text({sarif!r}); "
+            f"(d / 'scan_summary.json').write_text({summary!r})"
+        )
+        return [sys.executable, "-c", script, str(rep_dir)]
+
+    code, lines, _report = execute_audit(
+        repo,
+        output_dir=tmp_path / "out_cb",
+        base_dir=Path(__file__).resolve().parent.parent,
+        offline=True,
+        cli_overrides={"audit_profile": "agent", "cache_path": tmp_path / "cb.db"},
+        command_builder=_fake_cmd,
+        skip_binary_check=True,
+        yasa_version_override="0.3.3",
+    )
+    assert code in {0, 4}
+    cb_lines = [ln for ln in lines if ln.startswith("Caseboard:")]
+    assert len(cb_lines) == 1
+    assert "dropped_early_stop=" in cb_lines[0]
+    assert "pivots=" in cb_lines[0]

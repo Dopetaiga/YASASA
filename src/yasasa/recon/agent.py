@@ -154,6 +154,7 @@ class BoundedRepoReconAgent:
         max_steps: int = 6,
         max_readonly_calls_per_turn: int = 8,
         max_output_tokens: int | None = None,
+        include_entrypoints: bool = False,
     ) -> None:
         if not 1 <= max_steps <= 12:
             raise ValueError("recon_max_steps must be between 1 and 12")
@@ -164,6 +165,7 @@ class BoundedRepoReconAgent:
         self.max_steps = max_steps
         self.max_readonly_calls_per_turn = max_readonly_calls_per_turn
         self.max_output_tokens = max_output_tokens
+        self.include_entrypoints = include_entrypoints
 
     def _build_overlay(
         self,
@@ -215,7 +217,7 @@ class BoundedRepoReconAgent:
             schema_version=RULE_OVERLAY_SCHEMA_VERSION,
         )
         manifest_digest = json_sha256(list(manifest_files))
-        params_digest = combined_sha256(
+        hash_parts: list[Any] = [
             AGENT_LOOP_VERSION,
             TOOL_IMPL_VERSION,
             ACCESS_POLICY_VERSION,
@@ -232,7 +234,10 @@ class BoundedRepoReconAgent:
                 {"role": m["role"], "content": self.gateway.redact_text(m["content"])}
                 for m in initial_messages
             ],
-        )
+        ]
+        if self.include_entrypoints:
+            hash_parts.append({"include_entrypoints": True})
+        params_digest = combined_sha256(*hash_parts)
         return cache_ctx.key(ep_identity, params_digest), model_label
 
     def run(
@@ -282,12 +287,20 @@ class BoundedRepoReconAgent:
         tools_all = (*det_tools, manifest_tool, submit_tool)
         tools_terminal_only = (submit_tool,)
 
+        entrypoint_hint = (
+            "Custom `entrypoints` merging is enabled: anchor non-standard framework "
+            "entrypoints (e.g., MCP/FastMCP handlers or custom CLI dispatchers) in "
+            "`entrypoints` when observed in authorized files.\n\n"
+            if self.include_entrypoints
+            else ""
+        )
         manifest_list_text = ", ".join(manifest_files[:40]) if manifest_files else "(none)"
         initial_messages = [
             {
                 "role": "user",
                 "content": (
                     f"{playbook_text.strip()}\n\n"
+                    f"{entrypoint_hint}"
                     f"## Target Metadata\n"
                     f"- language: `{language}`\n"
                     f"- checker_ids: `{json.dumps(checker_ids, ensure_ascii=False)}`\n"

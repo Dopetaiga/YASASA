@@ -16,6 +16,7 @@ from ..jsts_lexer import (
     resolve_jsts_import_candidates,
 )
 from ..models import ToolTraceStep
+from ..security import REDACTED_TOKEN
 from .runtime_memory import Domain, ReadProbe
 from .sandbox import (
     MAX_TOOL_OUTPUT_CHARS,
@@ -35,6 +36,12 @@ MAX_AST_DEPTH = 64
 MAX_AST_NODES = 10_000
 MAX_SYMBOL_LEN = 128
 MAX_TOOL_CALLS_PER_TURN = 8
+_OUTLINE_LINE_THRESHOLD = 40
+_OUTLINE_CHAR_THRESHOLD = 1_800
+_MAX_OUTLINE_METHODS = 25
+_MAX_OUTLINE_ARGS_CHARS = 80
+_VALID_SYMBOL_MODES: frozenset[str] = frozenset({"auto", "outline", "body"})
+_LINE_PREFIX_RE = re.compile(r"^L(\d+):")
 
 _SYMBOL_RE = re.compile(r"^[A-Za-z_$][A-Za-z0-9_.$]*$")
 _READONLY_TOOL_NAMES: frozenset[str] = frozenset(
@@ -92,6 +99,90 @@ def _validate_symbol(raw: object) -> str:
     return sym
 
 
+def _validate_symbol_mode(raw: object) -> str:
+    if not isinstance(raw, str) or raw not in _VALID_SYMBOL_MODES:
+        raise SandboxAccessError(
+            "INVALID_ARGUMENT",
+            "mode must be one of 'auto', 'outline', or 'body'",
+        )
+    return raw
+
+
+def _truncate_redacted_snippet(text: str, max_len: int) -> str:
+    """Truncate already-redacted text without slicing inside a [REDACTED] token."""
+    if len(text) <= max_len:
+        return text
+    suffix = "..."
+    budget = max(0, max_len - len(suffix))
+    cut = text[:budget].rstrip()
+    idx = cut.rfind("[")
+    if idx != -1:
+        tail = cut[idx:]
+        if (
+            len(tail) < len(REDACTED_TOKEN)
+            and REDACTED_TOKEN.startswith(tail)
+            and text[idx : idx + len(REDACTED_TOKEN)] == REDACTED_TOKEN
+        ):
+            # Keep the complete [REDACTED] marker so callers never lose redaction signal.
+            end = idx + len(REDACTED_TOKEN)
+            return text[:end] + suffix
+    return cut + suffix
+
+
+def _format_method_signature(
+    node: ast.FunctionDef | ast.AsyncFunctionDef,
+    *,
+    redact: Callable[[str], str],
+) -> str:
+    prefix = "async def " if isinstance(node, ast.AsyncFunctionDef) else "def "
+    try:
+        args_str = ast.unparse(node.args)
+    except Exception:  # noqa: BLE001
+        args_str = "..."
+    redacted_args = redact(args_str)
+    redacted_args = _truncate_redacted_snippet(redacted_args, _MAX_OUTLINE_ARGS_CHARS)
+    return f"{prefix}{redact(node.name)}({redacted_args})"
+
+
+def _render_class_outline(
+    node: ast.ClassDef,
+    lines: list[str],
+    s_ln: int,
+    e_ln: int,
+    *,
+    redact: Callable[[str], str],
+) -> tuple[str, int]:
+    """Render redacted class header + optional 1-line docstring + up to 25 method ranges."""
+    header_ln = max(1, min(node.lineno, len(lines)))
+    header_line = f"L{header_ln:04d}: {redact(lines[header_ln - 1])}"
+    out_lines: list[str] = [header_line]
+    doc = ast.get_docstring(node, clean=True)
+    if doc:
+        first_doc = next((ln.strip() for ln in doc.splitlines() if ln.strip()), "")
+        if first_doc:
+            redacted_doc = _truncate_redacted_snippet(redact(first_doc), 120)
+            out_lines.append(f'  """{redacted_doc}"""')
+    methods: list[ast.FunctionDef | ast.AsyncFunctionDef] = [
+        stmt for stmt in node.body if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+    ]
+    methods.sort(key=lambda m: m.lineno)
+    shown = methods[:_MAX_OUTLINE_METHODS]
+    omitted = max(0, len(methods) - len(shown))
+    for method in shown:
+        m_start, m_end = _node_span(method)
+        out_lines.append(
+            f"- L{m_start}-L{m_end}: {_format_method_signature(method, redact=redact)}"
+        )
+    if omitted:
+        out_lines.append(
+            f"... ({omitted} more method(s) omitted; use read_file_lines or "
+            f'read_symbol_definition(symbol="{redact(node.name)}.<method>"))'
+        )
+    elif not methods:
+        out_lines.append(f"(class lines L{s_ln}-L{e_ln} contain no direct method definitions)")
+    return "\n".join(out_lines), omitted
+
+
 def _validate_int(raw: object, name: str, *, minimum: int = 1, maximum: int | None = None) -> int:
     if type(raw) is not int:
         raise SandboxAccessError("INVALID_ARGUMENT", f"{name} must be an integer")
@@ -139,14 +230,46 @@ def _node_span(node: ast.AST) -> tuple[int, int]:
     return max(1, int(start)), max(int(start), int(end))
 
 
+def _find_qualified_definitions_in_module(
+    tree: ast.Module,
+    owner: str,
+    member: str,
+    *,
+    deadline: float,
+) -> list[tuple[str, int, int, ast.AST]]:
+    """Find exact `Class.method` / nested class definitions under ClassDef(owner)."""
+    hits: list[tuple[str, int, int, ast.AST]] = []
+    seen: set[tuple[int, int]] = set()
+    for node in _iter_ast_nodes(tree, deadline=deadline):
+        if isinstance(node, ast.ClassDef) and node.name == owner:
+            for stmt in node.body:
+                StagingFileSandbox.check_deadline(deadline)
+                if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    if stmt.name == member:
+                        span = _node_span(stmt)
+                        if span not in seen:
+                            seen.add(span)
+                            hits.append((f"{owner}.{member}", span[0], span[1], stmt))
+    return hits
+
+
 def _find_definitions_in_module(
     tree: ast.Module,
     target_names: set[str],
     *,
     deadline: float,
-) -> list[tuple[str, int, int]]:
-    """Find FunctionDef, AsyncFunctionDef, ClassDef, or top-level Assign/AnnAssign definitions."""
-    hits: list[tuple[str, int, int]] = []
+    qualified_pair: tuple[str, str] | None = None,
+) -> list[tuple[str, int, int, ast.AST | None]]:
+    """Find qualified Class.member first, else FunctionDef/ClassDef/top-level Assign hits."""
+    if qualified_pair is not None:
+        owner, member = qualified_pair
+        qualified_hits = _find_qualified_definitions_in_module(
+            tree, owner, member, deadline=deadline
+        )
+        if qualified_hits:
+            return [(name, s, e, node) for name, s, e, node in qualified_hits]
+
+    hits: list[tuple[str, int, int, ast.AST | None]] = []
     seen: set[tuple[int, int]] = set()
 
     # Check top-level assignments first (constants / allowlists like ALLOWED_HOSTS = {...})
@@ -158,13 +281,13 @@ def _find_definitions_in_module(
                     span = _node_span(stmt)
                     if span not in seen:
                         seen.add(span)
-                        hits.append((tgt.id, span[0], span[1]))
+                        hits.append((tgt.id, span[0], span[1], stmt))
         elif isinstance(stmt, ast.AnnAssign):
             if isinstance(stmt.target, ast.Name) and stmt.target.id in target_names:
                 span = _node_span(stmt)
                 if span not in seen:
                     seen.add(span)
-                    hits.append((stmt.target.id, span[0], span[1]))
+                    hits.append((stmt.target.id, span[0], span[1], stmt))
 
     # Iterative walk for functions, async functions, and classes
     for node in _iter_ast_nodes(tree, deadline=deadline):
@@ -173,7 +296,7 @@ def _find_definitions_in_module(
                 span = _node_span(node)
                 if span not in seen:
                     seen.add(span)
-                    hits.append((node.name, span[0], span[1]))
+                    hits.append((node.name, span[0], span[1], node))
     return hits
 
 
@@ -283,7 +406,8 @@ def get_openai_tool_schemas(
                 "description": (
                     "Look up a Python or JS/TS function, class, or module-level constant "
                     "definition using static analysis (resolving local imports when file_path "
-                    "is provided)."
+                    "is provided). Prefers exact Class.method matches and returns an outline "
+                    "for large Python classes by default."
                 ),
                 "parameters": {
                     "type": "object",
@@ -296,6 +420,14 @@ def get_openai_tool_schemas(
                         "file_path": {
                             "type": ["string", "null"],
                             "description": "Optional relative POSIX path where the symbol is used.",
+                        },
+                        "mode": {
+                            "type": "string",
+                            "enum": ["auto", "outline", "body"],
+                            "description": (
+                                "View mode: 'auto' (default, outlines large Python classes), "
+                                "'outline', or 'body'."
+                            ),
                         },
                     },
                     "required": ["symbol"],
@@ -597,13 +729,16 @@ class ToolDispatcher:
         limit = min(MAX_TOOL_OUTPUT_CHARS, self.sandbox.max_output_chars)
         # Reserve no arbitrary envelope allowance. Measure the complete JSON after every change.
         remaining = limit
+        original_contents: dict[int, str] = {}
         for item in [payload, *payload.get("definitions", [])]:
             if "content" in item:
                 text = item["content"]
+                original_contents[id(item)] = text
                 item["content"] = _fit_string(text, remaining, _escaped_length)
                 if item["content"] != text:
                     item["truncated"] = True
                     reasons.append("CHAR_LIMIT")
+                    self._fill_truncation_hint(item, text)
                 remaining -= _escaped_length(item["content"])
 
         def encode() -> str:
@@ -620,12 +755,19 @@ class ToolDispatcher:
         for item in [*reversed(payload.get("definitions", [])), payload]:
             if "content" in item:
                 item["truncated"] = True
+                orig_text = original_contents.get(id(item), item["content"])
 
-                def measure(value: str, field: dict[str, Any] = item) -> int:
+                def measure(
+                    value: str,
+                    field: dict[str, Any] = item,
+                    full_text: str = orig_text,
+                ) -> int:
                     field["content"] = value
+                    self._fill_truncation_hint(field, full_text)
                     return len(encode())
 
                 item["content"] = _fit_string(item["content"], limit, measure)
+                self._fill_truncation_hint(item, orig_text)
                 encoded = encode()
                 if len(encoded) <= limit:
                     return encoded
@@ -842,12 +984,80 @@ class ToolDispatcher:
             probe,
         )
 
+    @staticmethod
+    def _fill_truncation_hint(item: dict[str, Any], orig_text: str | None = None) -> None:
+        orig_end = item.get("original_end_line")
+        fp = item.get("file_path")
+        if type(orig_end) is not int or not isinstance(fp, str) or not fp:
+            return
+        content = item.get("content", "")
+        if not isinstance(content, str):
+            content = ""
+        if item.get("view_mode") == "outline":
+            start_ln = item.get("start_line")
+            s_ln = start_ln if type(start_ln) is int and start_ln >= 1 else 1
+            sym = item.get("symbol")
+            end_ln = min(orig_end, s_ln + MAX_READ_LINES - 1)
+            item["next_start_line"] = None
+            if isinstance(sym, str) and sym:
+                item["truncation_hint"] = (
+                    f"read_symbol_definition(symbol='{sym}', file_path='{fp}', mode='outline') "
+                    f"or read_file_lines(file_path='{fp}', start_line={s_ln}, end_line={end_ln})"
+                )
+            else:
+                item["truncation_hint"] = (
+                    f"read_file_lines(file_path='{fp}', start_line={s_ln}, end_line={end_ln})"
+                )
+            return
+        last_seen: int | None = None
+        for ln in reversed(content.splitlines()):
+            m = _LINE_PREFIX_RE.match(ln)
+            if m:
+                last_seen = int(m.group(1))
+                break
+        if last_seen is None:
+            start_ln = item.get("start_line")
+            if type(start_ln) is int and 1 <= start_ln <= orig_end:
+                item["next_start_line"] = start_ln
+                item["truncation_hint"] = (
+                    f"read_file_lines(file_path='{fp}', start_line={start_ln}, "
+                    f"end_line={min(orig_end, start_ln + MAX_READ_LINES - 1)})"
+                )
+            return
+        last_line_incomplete = (
+            orig_text is not None
+            and len(content) < len(orig_text)
+            and not content.endswith("\n")
+            and orig_text[len(content)] != "\n"
+        )
+        next_ln = last_seen if last_line_incomplete else last_seen + 1
+        if next_ln <= orig_end:
+            item["next_start_line"] = next_ln
+            item["truncation_hint"] = (
+                f"read_file_lines(file_path='{fp}', start_line={next_ln}, "
+                f"end_line={min(orig_end, next_ln + MAX_READ_LINES - 1)})"
+            )
+            if type(item.get("end_line")) is int:
+                item["end_line"] = min(orig_end, last_seen)
+        else:
+            item["next_start_line"] = None
+            item["truncation_hint"] = None
+            if type(item.get("end_line")) is int:
+                item["end_line"] = min(orig_end, last_seen)
+
     def _exec_read_symbol(
         self, arguments: Mapping[str, Any], *, deadline: float
     ) -> tuple[dict[str, Any], str | None, str, int, bool]:
         symbol = _validate_symbol(arguments.get("symbol"))
+        mode = _validate_symbol_mode(arguments.get("mode", "auto"))
         raw_file = arguments.get("file_path")
         leaf = symbol.rsplit(".", 1)[-1]
+        qualified_pair: tuple[str, str] | None = None
+        if "." in symbol:
+            owner, member = symbol.rsplit(".", 1)
+            owner_leaf = owner.rsplit(".", 1)[-1]
+            if owner_leaf and member:
+                qualified_pair = (owner_leaf, member)
         target_names = {symbol, leaf}
 
         definitions: list[dict[str, Any]] = []
@@ -855,53 +1065,161 @@ class ToolDispatcher:
         scanned_files = 0
         primary_path: str | None = None
         resource_limited = False
+        file_cache: dict[str, tuple[str, int, list[str]]] = {}
 
+        # In fallback leaf pass inside raw_file, avoid matching unrelated `def clone()` before
+        # checking imported `Repo.clone` across files.
         def _find_defs_in_text(
-            norm_path: str, text: str, names: set[str]
-        ) -> list[tuple[str, int, int]]:
+            norm_path: str,
+            text: str,
+            names: set[str],
+            *,
+            qpair: tuple[str, str] | None = None,
+            qonly: bool = False,
+        ) -> list[tuple[str, int, int, ast.AST | None]]:
             if is_jsts_path(norm_path):
+                if qonly:
+                    return []
                 StagingFileSandbox.check_deadline(deadline)
-                return find_jsts_symbol_definitions(text, names)
+                return [
+                    (def_name, s_ln, e_ln, None)
+                    for def_name, s_ln, e_ln in find_jsts_symbol_definitions(text, names)
+                ]
             if not norm_path.endswith(".py"):
                 return []
             tree = _parse_ast_safe(text, norm_path)
             if tree is None:
                 return []
-            return _find_definitions_in_module(tree, names, deadline=deadline)
+            if qonly:
+                if qpair is None:
+                    return []
+                return [
+                    (name, s, e, node)
+                    for name, s, e, node in _find_qualified_definitions_in_module(
+                        tree, qpair[0], qpair[1], deadline=deadline
+                    )
+                ]
+            return _find_definitions_in_module(tree, names, deadline=deadline, qualified_pair=qpair)
 
-        def _extract_from(rel_path: str, names: set[str]) -> None:
+        def _build_def_item(
+            norm: str,
+            lines: list[str],
+            def_name: str,
+            s_ln: int,
+            e_ln: int,
+            node: ast.AST | None,
+        ) -> dict[str, Any]:
+            total_lines = max(1, e_ln - s_ln + 1)
+            full_end = min(e_ln, len(lines))
+            raw_char_len = sum(len(lines[i]) + 1 for i in range(max(0, s_ln - 1), full_end))
+            use_outline = isinstance(node, ast.ClassDef) and (
+                mode == "outline"
+                or (
+                    mode == "auto"
+                    and (
+                        total_lines > _OUTLINE_LINE_THRESHOLD
+                        or raw_char_len > _OUTLINE_CHAR_THRESHOLD
+                    )
+                )
+            )
+            if use_outline and isinstance(node, ast.ClassDef):
+                outline_text, omitted_methods = _render_class_outline(
+                    node,
+                    lines,
+                    s_ln,
+                    e_ln,
+                    redact=lambda s: self._redact_line(s, norm),
+                )
+                item: dict[str, Any] = {
+                    "file_path": norm,
+                    "symbol": def_name,
+                    "start_line": s_ln,
+                    "end_line": e_ln,
+                    "original_end_line": e_ln,
+                    "total_lines": total_lines,
+                    "next_start_line": None,
+                    "truncation_hint": None,
+                    "view_mode": "outline",
+                    "truncated": False,
+                    "content": outline_text,
+                }
+                if omitted_methods:
+                    item["omitted_methods"] = omitted_methods
+                return item
+
+            clamped_end = min(e_ln, s_ln + MAX_READ_LINES - 1, len(lines))
+            is_truncated = clamped_end < e_ln
+            next_start_line = clamped_end + 1 if is_truncated else None
+            hint = (
+                f"read_file_lines(file_path='{norm}', start_line={next_start_line}, "
+                f"end_line={min(e_ln, next_start_line + MAX_READ_LINES - 1)})"
+                if next_start_line is not None
+                else None
+            )
+            return {
+                "file_path": norm,
+                "symbol": def_name,
+                "start_line": s_ln,
+                "end_line": clamped_end,
+                "original_end_line": e_ln,
+                "total_lines": total_lines,
+                "next_start_line": next_start_line,
+                "truncation_hint": hint,
+                "view_mode": "body",
+                "truncated": is_truncated,
+                "content": _format_numbered(lines, s_ln, clamped_end),
+            }
+
+        def _read_cached(rel_path: str) -> tuple[str, str, list[str]] | None:
             nonlocal scanned_bytes, scanned_files, resource_limited
+            norm_key = normalize_relative_posix(rel_path)
+            if norm_key in file_cache:
+                cached_text, _nbytes, cached_lines = file_cache[norm_key]
+                return norm_key, cached_text, cached_lines
             if scanned_files >= self.sandbox.max_scan_files:
                 resource_limited = True
-                return
+                return None
             remaining_bytes = self.sandbox.max_scan_bytes - scanned_bytes
             if remaining_bytes <= 0:
                 resource_limited = True
-                return
+                return None
             try:
                 norm, text, nbytes = self.sandbox.read_text(
-                    rel_path, deadline=deadline, max_remaining_scan_bytes=remaining_bytes
+                    norm_key, deadline=deadline, max_remaining_scan_bytes=remaining_bytes
                 )
             except SandboxAccessError as exc:
                 if exc.status_code == "SCAN_BUDGET_EXCEEDED":
                     resource_limited = True
-                    return
+                    return None
                 raise
             scanned_files += 1
             scanned_bytes += nbytes
             lines = text.splitlines()
-            for def_name, s_ln, e_ln in _find_defs_in_text(norm, text, names):
-                clamped_end = min(e_ln, s_ln + MAX_READ_LINES - 1, len(lines))
-                definitions.append(
-                    {
-                        "file_path": norm,
-                        "symbol": def_name,
-                        "start_line": s_ln,
-                        "end_line": clamped_end,
-                        "truncated": clamped_end < e_ln,
-                        "content": _format_numbered(lines, s_ln, clamped_end),
-                    }
-                )
+            file_cache[norm] = (text, nbytes, lines)
+            return norm, text, lines
+
+        def _extract_from(
+            rel_path: str,
+            names: set[str],
+            *,
+            qpair: tuple[str, str] | None = None,
+            qonly: bool = False,
+        ) -> None:
+            if len(definitions) >= 3:
+                return
+            entry = _read_cached(rel_path)
+            if entry is None:
+                return
+            norm, text, lines = entry
+            for def_name, s_ln, e_ln, node in _find_defs_in_text(
+                norm, text, names, qpair=qpair, qonly=qonly
+            ):
+                definitions.append(_build_def_item(norm, lines, def_name, s_ln, e_ln, node))
+
+        origin_norm_cached: str | None = None
+        origin_is_jsts = False
+        import_cands_cached: list[tuple[str, str]] = []
+        is_self_or_cls = qualified_pair is not None and qualified_pair[0] in {"self", "cls"}
 
         if raw_file is not None:
             if not isinstance(raw_file, str):
@@ -910,52 +1228,119 @@ class ToolDispatcher:
                 raw_file, deadline=deadline
             )
             primary_path = norm_origin
+            origin_norm_cached = norm_origin
+            origin_is_jsts = is_jsts_path(norm_origin)
+            origin_lines_cached = origin_text.splitlines()
+            file_cache[norm_origin] = (origin_text, origin_bytes, origin_lines_cached)
             scanned_files += 1
             scanned_bytes += origin_bytes
-            origin_lines = origin_text.splitlines()
-            for def_name, s_ln, e_ln in _find_defs_in_text(norm_origin, origin_text, target_names):
-                clamped_end = min(e_ln, s_ln + MAX_READ_LINES - 1, len(origin_lines))
+
+            # Pass 1: for Python Class.member (excluding self/cls), try exact qualified match
+            # across origin -> imports -> .py repo files before falling back to bare leaf names.
+            first_qonly = qualified_pair is not None and not origin_is_jsts and not is_self_or_cls
+            for def_name, s_ln, e_ln, node in _find_defs_in_text(
+                norm_origin,
+                origin_text,
+                target_names,
+                qpair=qualified_pair,
+                qonly=first_qonly,
+            ):
                 definitions.append(
-                    {
-                        "file_path": norm_origin,
-                        "symbol": def_name,
-                        "start_line": s_ln,
-                        "end_line": clamped_end,
-                        "truncated": clamped_end < e_ln,
-                        "content": _format_numbered(origin_lines, s_ln, clamped_end),
-                    }
+                    _build_def_item(norm_origin, origin_lines_cached, def_name, s_ln, e_ln, node)
                 )
             if not definitions:
-                if is_jsts_path(norm_origin):
-                    import_cands = resolve_jsts_import_candidates(
+                if origin_is_jsts:
+                    import_cands_cached = resolve_jsts_import_candidates(
                         origin_text, symbol, norm_origin, self.sandbox.accessible_files
                     )
+                    if not import_cands_cached and leaf != symbol:
+                        import_cands_cached = resolve_jsts_import_candidates(
+                            origin_text, leaf, norm_origin, self.sandbox.accessible_files
+                        )
                 else:
                     origin_tree = _parse_ast_safe(origin_text, norm_origin)
-                    import_cands = (
+                    import_cands_cached = (
                         _resolve_import_candidates(
                             origin_tree, symbol, norm_origin, self.sandbox.accessible_files
                         )
                         if origin_tree is not None
                         else []
                     )
-                for cand_file, cand_sym in import_cands:
-                    _extract_from(cand_file, {cand_sym, leaf})
+                for cand_file, cand_sym in import_cands_cached:
+                    _extract_from(
+                        cand_file,
+                        {cand_sym, leaf},
+                        qpair=qualified_pair,
+                        qonly=first_qonly,
+                    )
                     if definitions:
                         primary_path = cand_file
                         break
 
-        if not definitions:
+        # Qualified repo scan: Python only, never for self/cls or JS/TS origins, never re-reading.
+        if (
+            not definitions
+            and qualified_pair is not None
+            and not is_self_or_cls
+            and not origin_is_jsts
+        ):
             for rel in self.sandbox.sorted_files:
                 if len(definitions) >= 3:
                     break
+                if not rel.endswith(".py") or rel in file_cache:
+                    continue
                 if scanned_files >= self.sandbox.max_scan_files or (
                     scanned_bytes >= self.sandbox.max_scan_bytes
                 ):
                     resource_limited = True
                     break
-                if rel == primary_path:
+                _extract_from(rel, target_names, qpair=qualified_pair, qonly=True)
+            if definitions and primary_path is None:
+                primary_path = str(definitions[0]["file_path"])
+
+        # Pass 2 (leaf fallback): always check cached origin & import_cands first with 0 extra I/O.
+        if (
+            not definitions
+            and qualified_pair is not None
+            and not origin_is_jsts
+            and not is_self_or_cls
+            and origin_norm_cached is not None
+        ):
+            origin_text_c, _nbytes, origin_lines_c = file_cache[origin_norm_cached]
+            for def_name, s_ln, e_ln, node in _find_defs_in_text(
+                origin_norm_cached, origin_text_c, target_names
+            ):
+                definitions.append(
+                    _build_def_item(origin_norm_cached, origin_lines_c, def_name, s_ln, e_ln, node)
+                )
+            if definitions:
+                resource_limited = False
+            else:
+                for cand_file, cand_sym in import_cands_cached:
+                    _extract_from(cand_file, {cand_sym, leaf})
+                    if definitions:
+                        primary_path = cand_file
+                        resource_limited = False
+                        break
+
+        if not definitions:
+            # Prefer already-cached files first so Pass 1 can never starve Pass 2 lookups.
+            for cached_rel in list(file_cache):
+                if len(definitions) >= 3:
+                    break
+                if cached_rel == primary_path:
                     continue
+                _extract_from(cached_rel, target_names)
+            for rel in self.sandbox.sorted_files:
+                if len(definitions) >= 3:
+                    break
+                if rel in file_cache:
+                    continue
+                if scanned_files >= self.sandbox.max_scan_files or (
+                    scanned_bytes >= self.sandbox.max_scan_bytes
+                ):
+                    resource_limited = True
+                    break
                 _extract_from(rel, target_names)
             if definitions and primary_path is None:
                 primary_path = str(definitions[0]["file_path"])
@@ -981,7 +1366,7 @@ class ToolDispatcher:
             reasons.append("LINE_LIMIT")
         if len(definitions) > 3:
             reasons.append("ITEM_LIMIT")
-        if resource_limited:
+        if resource_limited and len(definitions) < 3:
             reasons.append("RESOURCE_LIMIT")
         truncated = bool(reasons)
         payload = {

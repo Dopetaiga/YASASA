@@ -49,7 +49,7 @@ _VALID_HELPER_VERDICTS: frozenset[str] = frozenset(
 _VALID_PLANNER_TIERS: frozenset[str] = frozenset({"critical", "high", "medium"})
 
 _DROPPED_STATUSES: frozenset[HypothesisStatus] = frozenset(
-    {"DROPPED_SINGLE_CAP", "DROPPED_GLOBAL_BUDGET", "DROPPED_DEDUP"}
+    {"DROPPED_SINGLE_CAP", "DROPPED_GLOBAL_BUDGET", "DROPPED_DEDUP", "DROPPED_EARLY_STOP"}
 )
 _ACTIVE_DEDUP_STATUSES: frozenset[HypothesisStatus] = frozenset(
     {"OPEN", "IN_PROGRESS", "CONFIRMED", "NEEDS_REVIEW", "DISPROVED"}
@@ -616,6 +616,20 @@ class CaseboardStore:
                     update={
                         "status": "DROPPED_GLOBAL_BUDGET",
                         "drop_reason": self._redact_text(reason)[:200],
+                    }
+                )
+                dropped += 1
+        return dropped
+
+    def mark_remaining_early_stop_dropped(self, reason: str) -> int:
+        redacted_reason = clamp_redacted_text(self._redact_text(reason), 200)
+        dropped = 0
+        for idx, rec in enumerate(self.hypotheses):
+            if rec.status == "OPEN":
+                self.hypotheses[idx] = rec.model_copy(
+                    update={
+                        "status": "DROPPED_EARLY_STOP",
+                        "drop_reason": redacted_reason,
                     }
                 )
                 dropped += 1

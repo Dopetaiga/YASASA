@@ -139,6 +139,146 @@ def test_cli_invalid_rule_overlay_args_exit_2_without_secret_leak(tmp_path: Path
     assert res2.exit_code == 2
 
 
+def test_pipeline_rule_overlay_include_entrypoints_forwarding_and_cache_isolation(
+    tmp_path: Path,
+) -> None:
+    from yasasa.recon.agent import BoundedRepoReconAgent, load_recon_playbook
+    from yasasa.recon.map_agent import BoundedMapAgent
+    from yasasa.runner.staging import create_staging_view
+    from yasasa.tools import StagingFileSandbox
+
+    repo = _make_repo(tmp_path)
+    out = tmp_path / "out"
+    ep_reply = _tool_reply(
+        "submit_rule_overlay",
+        {
+            "sources": [],
+            "sinks": [],
+            "sanitizers": [],
+            "entrypoints": [
+                {
+                    "kind": "MCP",
+                    "file_path": "deploy/docker/mcp_bridge.py",
+                    "func_name": "fetch",
+                    "rationale": "Custom MCP handler entrypoint",
+                    "anchor_file": "deploy/docker/mcp_bridge.py",
+                    "anchor_line": 3,
+                    "anchor_symbol_or_quote": "async def fetch",
+                }
+            ],
+        },
+    )
+
+    code_off, lines_off, _ = execute_audit(
+        repo,
+        output_dir=out / "ep_off",
+        base_dir=REPO_ROOT,
+        cli_overrides={
+            "rule_overlay_mode": "auto",
+            "rule_overlay_include_entrypoints": False,
+            "strong": [Endpoint(base_url="http://127.0.0.1:8000/v1", model="strong-m")],
+            "cache_path": tmp_path / "ep_off.db",
+        },
+        transport=httpx.MockTransport(lambda _r: ep_reply),
+        command_builder=_fake_sarif_cmd([]),
+        skip_binary_check=True,
+        yasa_version_override="0.2.30-sim",
+    )
+    assert code_off == 0
+    assert any("skipped_entrypoints=1" in ln for ln in lines_off)
+
+    captured_rules: list[str] = []
+
+    def _capture_builder(_staging: Path, merged_rule_path: Path, report_dir: Path) -> list[str]:
+        captured_rules.append(merged_rule_path.read_text(encoding="utf-8"))
+        return _fake_sarif_cmd([])(_staging, merged_rule_path, report_dir)
+
+    code_on, lines_on, _ = execute_audit(
+        repo,
+        output_dir=out / "ep_on",
+        base_dir=REPO_ROOT,
+        cli_overrides={
+            "rule_overlay_mode": "auto",
+            "rule_overlay_include_entrypoints": True,
+            "strong": [Endpoint(base_url="http://127.0.0.1:8000/v1", model="strong-m")],
+            "cache_path": tmp_path / "ep_on.db",
+        },
+        transport=httpx.MockTransport(lambda _r: ep_reply),
+        command_builder=_capture_builder,
+        skip_binary_check=True,
+        yasa_version_override="0.2.30-sim",
+    )
+    assert code_on == 0
+    assert any("entrypoints=1" in ln and "skipped_entrypoints=" not in ln for ln in lines_on)
+    merged_json = json.loads(captured_rules[0])
+    assert {
+        "attribute": "MCP",
+        "filePath": "/deploy/docker/mcp_bridge.py",
+        "functionName": "fetch",
+    } in merged_json[0]["entrypoints"]
+
+    # Cache key isolation on both BoundedRepoReconAgent and BoundedMapAgent
+    settings = Settings(
+        strong=[Endpoint(base_url="http://127.0.0.1:8000/v1", model="strong-m")],  # type: ignore[arg-type]
+        cache_path=tmp_path / "ep_key.db",
+    )
+    pb_text, pb_hash = load_recon_playbook(base_dir=REPO_ROOT)
+    staging = create_staging_view(repo, excluded_dirs=(), allowed_extensions=(".py",))
+    try:
+        assert StagingFileSandbox(staging.staging_dir, staging.model_accessible_files) is not None
+        with TieredModelGateway(settings, target=repo, sleep=lambda _: None) as gw:
+            recon_off = BoundedRepoReconAgent(gw, include_entrypoints=False)
+            recon_on = BoundedRepoReconAgent(gw, include_entrypoints=True)
+            msgs = [{"role": "user", "content": pb_text[:50]}]
+            rk_off, _ = recon_off._build_cache_key(
+                language="python",
+                checker_ids=["taint_flow_python_input"],
+                repo_fingerprint="r" * 64,
+                base_rule_bundle_hash="b" * 64,
+                playbook_hash=pb_hash,
+                manifest_files=[],
+                initial_messages=msgs,
+                tools_all=[],
+            )
+            rk_on, _ = recon_on._build_cache_key(
+                language="python",
+                checker_ids=["taint_flow_python_input"],
+                repo_fingerprint="r" * 64,
+                base_rule_bundle_hash="b" * 64,
+                playbook_hash=pb_hash,
+                manifest_files=[],
+                initial_messages=msgs,
+                tools_all=[],
+            )
+            assert rk_off != rk_on
+
+            map_off = BoundedMapAgent(gw, include_entrypoints=False)
+            map_on = BoundedMapAgent(gw, include_entrypoints=True)
+            mk_off, _ = map_off._build_cache_key(
+                language="python",
+                checker_ids=["taint_flow_python_input"],
+                repo_fingerprint="r" * 64,
+                base_rule_bundle_hash="b" * 64,
+                playbook_hash=pb_hash,
+                manifest_files=[],
+                initial_messages=msgs,
+                tools_all=[],
+            )
+            mk_on, _ = map_on._build_cache_key(
+                language="python",
+                checker_ids=["taint_flow_python_input"],
+                repo_fingerprint="r" * 64,
+                base_rule_bundle_hash="b" * 64,
+                playbook_hash=pb_hash,
+                manifest_files=[],
+                initial_messages=msgs,
+                tools_all=[],
+            )
+            assert mk_off != mk_on
+    finally:
+        staging.cleanup()
+
+
 def test_pipeline_off_and_offline_zero_llm_and_no_overlay_file(tmp_path: Path) -> None:
     repo = _make_repo(tmp_path)
     out = tmp_path / "out"

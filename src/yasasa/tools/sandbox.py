@@ -15,7 +15,7 @@ from ..runner.staging import ACCESS_POLICY_VERSION, MODEL_ACCESS_MAX_BYTES
 from ..security import REDACTION_POLICY_VERSION
 from .runtime_memory import Counter, Domain, ReadProbe, SnapshotMemory
 
-TOOL_IMPL_VERSION = "tools_v3"
+TOOL_IMPL_VERSION = "tools_v4"
 MAX_SINGLE_FILE_BYTES = MODEL_ACCESS_MAX_BYTES  # 262_144 (256 KiB)
 MAX_SCAN_BYTES = 2 * 1024 * 1024  # 2 MiB cumulative scan cap
 MAX_SCAN_FILES = 500

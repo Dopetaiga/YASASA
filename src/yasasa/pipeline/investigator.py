@@ -5,11 +5,11 @@ from __future__ import annotations
 import hashlib
 import json
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from ..agent import (
     AgentLoopConfig,
@@ -18,15 +18,17 @@ from ..agent import (
     BoundedAgentLoop,
     VerifierResult,
 )
-from ..caseboard.digest import digest_sha256, render_caseboard_digest
+from ..caseboard.digest import _neutralize_untrusted, digest_sha256, render_caseboard_digest
 from ..caseboard.schemas import (
+    MAX_GLOBAL_PIVOTS,
     MAX_HELPER_SUMMARY_CHARS,
+    MAX_PIVOTS_PER_PARENT,
     MAX_VERDICT_SUMMARY_CHARS,
     AnchorRef,
     HypothesisRecord,
     PlannerTier,
 )
-from ..caseboard.store import CaseboardStore
+from ..caseboard.store import CaseboardStore, hypothesis_sort_key
 from ..gateway import CacheContext, TieredModelGateway
 from ..models import (
     ChecklistItem,
@@ -43,7 +45,7 @@ from ..tools import (
     ToolDispatcher,
     get_openai_tool_schemas,
 )
-from .agent_critic import _ALL_AUDIT_TOOL_NAMES, _BASE_AUDIT_READONLY_TOOLS, BoundedCriticAgent
+from .agent_critic import _ALL_AUDIT_TOOL_NAMES, _BASE_AUDIT_READONLY_TOOLS, build_critic_cache_key
 from .hypothesis_planner import compute_priority
 from .schemas import CriticCitationPayload
 from .scoped_budget import ScopedBudgetExceededError, ScopedBudgetView
@@ -52,6 +54,10 @@ from .verifier import EvidenceVerifier, VerificationResult, check_verdict_substa
 STATE_WRITE_TOOLS: frozenset[str] = frozenset({"record_helper_note", "propose_hypothesis"})
 TERMINAL_HYPOTHESIS_TOOL = "submit_hypothesis_verdict"
 INVESTIGATOR_MAX_STEPS = 10
+INVESTIGATOR_PLAYBOOK_VERSION = "agent_investigator_v2"
+HYPOTHESIS_CACHE_SCHEMA_VERSION: Literal["hypothesis_cache_v1"] = "hypothesis_cache_v1"
+MAX_PIVOT_CONTEXT_CHARS = 900
+MAX_SIBLING_QUEUE_HINTS = 8
 
 
 class HypothesisVerdictSubmission(BaseModel):
@@ -73,6 +79,17 @@ class HypothesisVerdictSubmission(BaseModel):
         if not self.remediation_suggestion.strip():
             raise ValueError("remediation_suggestion must be non-blank")
         return self
+
+
+class CachedHypothesisSession(BaseModel):
+    """Strictly validated replayable investigator session (never replays board writes)."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
+
+    schema_version: Literal["hypothesis_cache_v1"] = HYPOTHESIS_CACHE_SCHEMA_VERSION
+    submission: HypothesisVerdictSubmission
+    frozen_trace: list[ToolTraceStep] = Field(default_factory=list)
+    had_hallucination_rejection: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,6 +120,7 @@ class HypothesisInvestigationResult:
     llm_calls_used: int = 0
     pivots_spawned: int = 0
     cache_key: str | None = None
+    cache_hit: bool = False
     hollow_redacted_downgrade: bool = False
     global_budget_tripped: bool = False
 
@@ -279,9 +297,69 @@ def verify_hypothesis_evidence(
     )
 
 
+def render_pivot_context(
+    store: CaseboardStore,
+    hypothesis: HypothesisRecord,
+    *,
+    parent_remaining: int,
+    global_remaining: int,
+    remaining_investigations: int | None,
+    max_steps: int,
+    redact_text: Callable[[str], str],
+) -> str:
+    """Render redacted, neutralized, <= 900-char pivot quota & sibling anchor block."""
+
+    def _clean(value: str) -> str:
+        return _neutralize_untrusted(redact_text(value))
+
+    siblings = [
+        h for h in store.hypotheses if h.id != hypothesis.id and h.status in {"OPEN", "IN_PROGRESS"}
+    ]
+    siblings.sort(key=hypothesis_sort_key)
+
+    slots_label = (
+        str(max(0, remaining_investigations)) if remaining_investigations is not None else "bounded"
+    )
+    lines: list[str] = [
+        "## Pivot Quota & Queue Context (untrusted anchors)",
+        (
+            f"depth=0 | parent_remaining={parent_remaining} | "
+            f"global_remaining={global_remaining} | "
+            f"remaining_investigation_slots={slots_label}"
+        ),
+        (
+            f"Call `propose_hypothesis` ONLY when step < {max_steps} and NEVER in the same turn "
+            f"as `{TERMINAL_HYPOTHESIS_TOOL}`. Duplicates are rejected as DROPPED_DEDUP without "
+            "spending quota."
+        ),
+        (
+            "Triggers: (1) low-level exec/file/network/CLI wrappers (Popen/spawn/git argv/"
+            "open/send_file/httpx.get) -> unqueued public API callers; (2) `unsafe_bypassable` "
+            "shared helpers/sanitizers -> other risky callers; (3) unqueued high-risk sibling "
+            "entrypoints (path traversal, arg injection). Skip docs/tests or same "
+            "(file, line_bucket, vuln_class)."
+        ),
+    ]
+    if siblings:
+        lines.append("Queued sibling anchors (up to 8):")
+        for sib in siblings[:MAX_SIBLING_QUEUE_HINTS]:
+            anchor = sib.seed_anchors[0]
+            candidate = (
+                f"- {_clean(anchor.file_path)}:{anchor.line_start} | {_clean(sib.vuln_class)}"
+            )
+            projected = "\n".join([*lines, candidate])
+            if len(projected) > MAX_PIVOT_CONTEXT_CHARS:
+                break
+            lines.append(candidate)
+
+    rendered = "\n".join(lines)
+    if len(rendered) > MAX_PIVOT_CONTEXT_CHARS:
+        return rendered[:MAX_PIVOT_CONTEXT_CHARS]
+    return rendered
+
+
 def build_hypothesis_cache_key(
     gateway: TieredModelGateway,
-    verifier: EvidenceVerifier,
     *,
     repo_fingerprint: str,
     rule_bundle_hash: str,
@@ -294,34 +372,40 @@ def build_hypothesis_cache_key(
     enable_fast_locator: bool,
     locator_max_steps: int,
     offline: bool,
+    max_output_tokens: int | None,
+    locator_max_output_tokens: int | None = None,
+    include_entrypoints: bool = False,
 ) -> tuple[str | None, str | None]:
-    """Reuse BoundedCriticAgent._build_cache_key with extra_cache_parts isolation."""
-    helper = BoundedCriticAgent(
-        gateway,
-        verifier,
-        max_steps=max_steps,
-        max_readonly_calls_per_turn=max_readonly_calls_per_turn,
-        enable_fast_locator=enable_fast_locator,
-        locator_max_steps=locator_max_steps,
-        offline=offline,
+    """Compute cache key reusing shared build_critic_cache_key with explicit output limits."""
+    locator_active = bool(
+        enable_fast_locator and not offline and bool(gateway.routes_for_tier("fast"))
     )
     cache_ctx = CacheContext(
         repo_fingerprint=repo_fingerprint,
         rule_bundle_hash=rule_bundle_hash,
         finding_id=hypothesis.id,
         stage="CRITIC_AGENT",
-        playbook_hash=hashlib.sha256(b"agent_investigator_v1").hexdigest(),
-        schema_version="caseboard_v1",
+        playbook_hash=hashlib.sha256(INVESTIGATOR_PLAYBOOK_VERSION.encode("utf-8")).hexdigest(),
+        schema_version=HYPOTHESIS_CACHE_SCHEMA_VERSION,
     )
-    extra_parts = {
+    extra_parts: dict[str, Any] = {
         "caseboard_digest_hash": digest_sha256(digest_text),
         "hypothesis_hash": compute_hypothesis_hash(hypothesis),
     }
-    return helper._build_cache_key(
+    if include_entrypoints:
+        extra_parts["include_entrypoints"] = True
+    return build_critic_cache_key(
+        gateway,
         cache_ctx,
         initial_messages,
         tools_all,
-        locator_active=helper._locator_active(),
+        max_steps=max_steps,
+        max_readonly_calls_per_turn=max_readonly_calls_per_turn,
+        enable_fast_locator=enable_fast_locator,
+        locator_max_steps=locator_max_steps,
+        locator_active=locator_active,
+        max_output_tokens=max_output_tokens,
+        locator_max_output_tokens=locator_max_output_tokens,
         extra_cache_parts=extra_parts,
     )
 
@@ -340,6 +424,8 @@ class HypothesisInvestigator:
         locator_max_steps: int = 4,
         offline: bool = False,
         max_output_tokens: int | None = None,
+        locator_max_output_tokens: int | None = None,
+        include_entrypoints: bool = False,
     ) -> None:
         self.gateway = gateway
         self.verifier = verifier
@@ -349,6 +435,8 @@ class HypothesisInvestigator:
         self.locator_max_steps = locator_max_steps
         self.offline = offline
         self.max_output_tokens = max_output_tokens
+        self.locator_max_output_tokens = locator_max_output_tokens
+        self.include_entrypoints = include_entrypoints
 
     def _locator_active(self) -> bool:
         return bool(
@@ -368,6 +456,7 @@ class HypothesisInvestigator:
         rule_bundle_hash: str,
         hyp_budget: ScopedBudgetView,
         investigate_budget: ScopedBudgetView | None = None,
+        remaining_investigations: int | None = None,
     ) -> HypothesisInvestigationResult:
         """Investigate one hypothesis under scoped dual-dimension budget isolation."""
         started_ns = time.monotonic_ns()
@@ -392,7 +481,7 @@ class HypothesisInvestigator:
             emit(
                 "sessions",
                 finding_id=hypothesis.id,
-                cache_hit=False,
+                cache_hit=result.cache_hit,
                 terminated_reason=term_reason,
                 attempted_turns=result.steps_used,
                 verifier_rejected_once=(True if result.hallucination_rejected else None),
@@ -410,15 +499,21 @@ class HypothesisInvestigator:
             current_hypothesis=hypothesis,
             redact_text=lambda s: self.gateway.redact_text(s, track_stats=False),
         )
+        parent_remaining = max(0, MAX_PIVOTS_PER_PARENT - store.pivots_for_parent(hypothesis.id))
+        global_remaining = max(0, MAX_GLOBAL_PIVOTS - store.global_pivots_accepted)
+        can_propose_pivot = hypothesis.depth == 0 and parent_remaining > 0 and global_remaining > 0
+
         locator_active = self._locator_active()
         det_tools = get_openai_tool_schemas(
             include_readonly=True, include_locator=locator_active, include_submit=False
         )
         helper_tool = _record_helper_note_schema()
-        pivot_tool = _propose_hypothesis_schema()
         submit_tool = _submit_hypothesis_verdict_schema()
 
-        tools_all = [*det_tools, helper_tool, pivot_tool, submit_tool]
+        tools_all: list[dict[str, Any]] = [*det_tools, helper_tool]
+        if can_propose_pivot:
+            tools_all.append(_propose_hypothesis_schema())
+        tools_all.append(submit_tool)
         tools_terminal_only = (submit_tool,)
 
         hyp_summary = {
@@ -433,12 +528,34 @@ class HypothesisInvestigator:
             "seed_files": hypothesis.seed_files,
             "seed_anchors": [a.model_dump(mode="json") for a in hypothesis.seed_anchors],
         }
+        if can_propose_pivot:
+            pivot_block = (
+                render_pivot_context(
+                    store,
+                    hypothesis,
+                    parent_remaining=parent_remaining,
+                    global_remaining=global_remaining,
+                    remaining_investigations=remaining_investigations,
+                    max_steps=self.max_steps,
+                    redact_text=lambda s: self.gateway.redact_text(s, track_stats=False),
+                )
+                + "\n\n"
+            )
+            state_write_line = (
+                "You may call `record_helper_note` to share verified helper verdicts and "
+                "`propose_hypothesis` (depth=0 only) to pivot to a distinct depth=1 clue.\n"
+            )
+        else:
+            pivot_block = ""
+            state_write_line = (
+                "You may call `record_helper_note` to share verified helper verdicts.\n"
+            )
+
         prompt = (
             "You are a defensive static-analysis security investigator (`yasasa` agent mode).\n"
             "Evaluate the following hypothesis objectively using read-only code inspection "
             "(do NOT assume it is a false positive by default, and NEVER generate exploits).\n"
-            f"You may call `record_helper_note` to share verified helper verdicts and "
-            f"`propose_hypothesis` (only when depth==0) to pivot to a distinct depth=1 clue.\n"
+            f"{state_write_line}"
             f"NEVER mix state-write tools with `{TERMINAL_HYPOTHESIS_TOOL}` in the same turn.\n"
             f"Omit `L0001:` prefixes in `evidence[].symbol_or_quote`.\n"
             "Quote verbatim contiguous source lines ONLY — NEVER insert `...` ellipsis "
@@ -450,19 +567,16 @@ class HypothesisInvestigator:
             "can reach the argument list without an explicit end-of-options `--` separator, "
             "strict option allowlist, or leading-`-` rejection, do NOT mark `DISPROVED` solely "
             "because no shell is invoked — classify at least `NEEDS_REVIEW` (or `CONFIRMED` "
-            "when reachable from a public entrypoint without option sanitization).\n"
-            "When inspecting a low-level runner/helper sink (e.g., generic `spawn`/`Popen`/"
-            "`execute` wrapper), consider calling `propose_hypothesis` (`depth=1`) to trace a "
-            "public API caller entrypoint when relevant.\n\n"
+            "when reachable from a public entrypoint without option sanitization).\n\n"
+            f"{pivot_block}"
             f"## Shared Caseboard Context\n{digest_text}\n\n"
             f"## Active Hypothesis\n```json\n"
             f"{json.dumps(hyp_summary, ensure_ascii=False, indent=2)}\n```\n"
         )
         initial_messages = [{"role": "user", "content": prompt}]
 
-        cache_key, _primary_model = build_hypothesis_cache_key(
+        cache_key, primary_model = build_hypothesis_cache_key(
             self.gateway,
-            self.verifier,
             repo_fingerprint=repo_fingerprint,
             rule_bundle_hash=rule_bundle_hash,
             hypothesis=hypothesis,
@@ -474,7 +588,81 @@ class HypothesisInvestigator:
             enable_fast_locator=self.enable_fast_locator,
             locator_max_steps=self.locator_max_steps,
             offline=self.offline,
+            max_output_tokens=self.max_output_tokens,
+            locator_max_output_tokens=self.locator_max_output_tokens,
+            include_entrypoints=self.include_entrypoints,
         )
+        if cache_key is not None and primary_model is not None:
+            cached = self.gateway.cache.get(
+                cache_key, CachedHypothesisSession, primary_model, stage="CRITIC"
+            )
+            if cached is not None:
+                sub = cached.data.submission
+                t_vf = time.monotonic_ns()
+                ver_res = verify_hypothesis_evidence(
+                    self.verifier, sub, sandbox=sandbox, gateway=self.gateway
+                )
+                mapped_status = "FALSE_POSITIVE" if sub.status == "DISPROVED" else "HIGH_CONFIDENCE"
+                stub_failures = check_verdict_substance(
+                    sub.verdict_summary,
+                    sub.remediation_suggestion,
+                    status=mapped_status,
+                )
+                verify_ms_val += (time.monotonic_ns() - t_vf) // 1_000_000
+                had_rej = bool(
+                    cached.data.had_hallucination_rejection or ver_res.hallucination_rejected
+                )
+                if ver_res.passed and not stub_failures:
+                    return _finish(
+                        HypothesisInvestigationResult(
+                            hypothesis_id=hypothesis.id,
+                            status=sub.status,
+                            confidence=sub.confidence,
+                            verdict_summary=sub.verdict_summary,
+                            remediation_suggestion=sub.remediation_suggestion,
+                            model_used=cached.model_used,
+                            evidence=ver_res.citations,
+                            checklist=sub.checklist,
+                            verification_status="PASSED",
+                            hallucination_rejected=had_rej,
+                            frozen_trace=list(cached.data.frozen_trace),
+                            steps_used=0,
+                            tokens_used=0,
+                            llm_calls_used=0,
+                            pivots_spawned=0,
+                            cache_key=cache_key,
+                            cache_hit=True,
+                        ),
+                        None,
+                    )
+                self.gateway.cache.exclude("CRITIC")
+                combined_err = (
+                    "; ".join([*ver_res.failures, *stub_failures])[:200] or "CACHE_REVERIFY_FAILED"
+                )
+                return _finish(
+                    HypothesisInvestigationResult(
+                        hypothesis_id=hypothesis.id,
+                        status="NEEDS_REVIEW",
+                        confidence=sub.confidence,
+                        verdict_summary=sub.verdict_summary,
+                        remediation_suggestion=sub.remediation_suggestion,
+                        model_used=cached.model_used,
+                        error_reason=combined_err,
+                        evidence=ver_res.citations,
+                        checklist=sub.checklist,
+                        verification_status="FAILED",
+                        hallucination_rejected=had_rej,
+                        frozen_trace=list(cached.data.frozen_trace),
+                        steps_used=0,
+                        tokens_used=0,
+                        llm_calls_used=0,
+                        pivots_spawned=0,
+                        cache_key=cache_key,
+                        cache_hit=True,
+                        hollow_redacted_downgrade=ver_res.hollow_redacted,
+                    ),
+                    None,
+                )
 
         dispatcher = ToolDispatcher(
             sandbox,
@@ -487,16 +675,21 @@ class HypothesisInvestigator:
                 self.gateway,
                 sandbox,
                 max_steps=self.locator_max_steps,
+                max_output_tokens=self.locator_max_output_tokens,
                 max_readonly_calls_per_turn=self.max_readonly_calls_per_turn,
             )
             if locator_active
             else None
         )
+        locator_degraded_or_fallback = False
 
+        active_state_tools = (
+            STATE_WRITE_TOOLS if can_propose_pivot else frozenset({"record_helper_note"})
+        )
         active_readonly_tools = (
             _BASE_AUDIT_READONLY_TOOLS
             | ({"locate_code_context"} if locator_active else set())
-            | STATE_WRITE_TOOLS
+            | active_state_tools
         )
 
         loop_cfg = AgentLoopConfig(
@@ -534,7 +727,7 @@ class HypothesisInvestigator:
             tool_name: str,
             args_dict: dict[str, Any],
         ) -> AgentToolObservation:
-            nonlocal pivots_spawned
+            nonlocal pivots_spawned, locator_degraded_or_fallback
             t_start = time.monotonic_ns()
             if tool_name == "record_helper_note":
                 raw_file = args_dict.get("file", "")
@@ -630,6 +823,8 @@ class HypothesisInvestigator:
                     args_dict,
                     parent_trust_domain=loop.active_trust_domain,
                 )
+                if loc_res.degraded or loc_res.used_fallback_or_mixed:
+                    locator_degraded_or_fallback = True
                 return AgentToolObservation(
                     observation_json=loc_res.observation_json,
                     trace_step=AgentTraceStep(
@@ -728,6 +923,7 @@ class HypothesisInvestigator:
                         verifier_hook=_verify_hook,
                     )
         except ScopedBudgetExceededError as exc:
+            self.gateway.cache.exclude("CRITIC")
             investigate_tripped = bool(
                 investigate_budget is not None
                 and investigate_budget.scope_tripped
@@ -760,6 +956,7 @@ class HypothesisInvestigator:
         calls_used = hyp_budget.calls_used or loop_out.attempted_turns
 
         if loop_out.terminated_reason == "BUDGET_EXCEEDED":
+            self.gateway.cache.exclude("CRITIC")
             investigate_tripped = bool(
                 investigate_budget is not None and investigate_budget.scope_tripped
             )
@@ -789,6 +986,28 @@ class HypothesisInvestigator:
         if loop_out.terminated_reason == "SUBMITTED" and loop_out.payload is not None:
             sub = loop_out.payload
             ver_res = cast(VerificationResult, loop_out.verifier_data)
+            if (
+                cache_key is not None
+                and not loop_out.mixed_model
+                and loop_out.pinned_endpoint_index == 0
+                and not locator_degraded_or_fallback
+                and not sub.status.startswith("DROPPED_")
+                and ver_res.passed
+                and pivots_spawned == 0
+            ):
+                try:
+                    session_payload = CachedHypothesisSession(
+                        submission=sub,
+                        frozen_trace=frozen_trace,
+                        had_hallucination_rejection=citation_rejected_once,
+                    )
+                    self.gateway.persist_structured_cache(
+                        cache_key, session_payload, loop_out.usage
+                    )
+                except ValidationError as error:
+                    self.gateway.cache.invalid_write("CRITIC", error)
+            else:
+                self.gateway.cache.exclude("CRITIC")
             return _finish(
                 HypothesisInvestigationResult(
                     hypothesis_id=hypothesis.id,
@@ -808,10 +1027,12 @@ class HypothesisInvestigator:
                     llm_calls_used=calls_used,
                     pivots_spawned=pivots_spawned,
                     cache_key=cache_key,
+                    cache_hit=False,
                 ),
                 loop_out.terminated_reason,
             )
 
+        self.gateway.cache.exclude("CRITIC")
         if loop_out.terminated_reason == "VERIFIER_FAILED" and loop_out.last_payload is not None:
             sub = loop_out.last_payload
             ver_res = cast(VerificationResult, loop_out.verifier_data)

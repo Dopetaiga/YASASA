@@ -655,12 +655,36 @@ def test_caseboard_schemas_isolated_leaf_import(tmp_path: Path) -> None:
     )
     script = """
 from yasasa.caseboard import CASEBOARD_SCHEMA_VERSION, CaseboardReport, CaseboardStore
-from yasasa.caseboard.schemas import AnchorRef, HypothesisRecord
+from yasasa.caseboard.schemas import AnchorRef, HypothesisRecord, serialize_caseboard
 
 assert CASEBOARD_SCHEMA_VERSION == "caseboard_v1"
 rep = CaseboardReport(run_id="0123456789abcdef")
 assert rep.schema_version == "caseboard_v1"
 assert CaseboardStore(run_id="0123456789abcdef").to_report() == rep
+early = HypothesisRecord(
+    id="0000000000000001",
+    depth=0,
+    title="Skipped on early stop",
+    vuln_class="CWE-78",
+    origin="yasa",
+    planner_tier="medium",
+    priority=50,
+    status="DROPPED_EARLY_STOP",
+    drop_reason="Stopped after 3 consecutive DISPROVED hypotheses",
+    attacker_premise="p",
+    expected_failure="e",
+    seed_files=["app/a.py"],
+    seed_anchors=[AnchorRef(file_path="app/a.py", line_start=1, line_end=1)],
+    dedup_file="app/a.py",
+    dedup_symbol=None,
+    dedup_line_bucket=0,
+)
+rep_early = CaseboardReport(
+    run_id="0123456789abcdef",
+    early_stopped=True,
+    hypotheses=[early],
+)
+assert CaseboardReport.model_validate_json(serialize_caseboard(rep_early), strict=True) == rep_early
 assert AnchorRef is not None and HypothesisRecord is not None
 """
     _run_isolated(tmp_path, blocked, script)

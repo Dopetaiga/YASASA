@@ -23,6 +23,7 @@ _CONCLUDED_STATUSES = frozenset(
         "DROPPED_SINGLE_CAP",
         "DROPPED_GLOBAL_BUDGET",
         "DROPPED_DEDUP",
+        "DROPPED_EARLY_STOP",
     }
 )
 

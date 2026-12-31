@@ -98,6 +98,71 @@ def _policy_version_hash() -> str:
     )
 
 
+def build_critic_cache_key(
+    gateway: TieredModelGateway,
+    cache_context: CacheContext,
+    initial_messages: list[dict[str, str]],
+    tools_all: list[dict[str, Any]],
+    *,
+    max_steps: int,
+    max_readonly_calls_per_turn: int,
+    enable_fast_locator: bool,
+    locator_max_steps: int,
+    locator_active: bool,
+    max_output_tokens: int | None,
+    locator_max_output_tokens: int | None = None,
+    layout: str = "legacy",
+    extra_cache_parts: Mapping[str, Any] | None = None,
+) -> tuple[str | None, str | None]:
+    """Compute a policy- and output-cap-isolated SQLite cache key for critic/investigator loops."""
+    routes = gateway.routes_for_tier("strong")
+    if not routes:
+        return None, None
+    primary = routes[0]
+    ep_identity = gateway.endpoint_identity(primary)
+    model_label = gateway.redact_text(primary.model)
+    fast_identity: Any = None
+    if locator_active:
+        matching_fast = gateway.matching_endpoints_for_domain(
+            "fast", endpoint_trust_domain(primary)
+        )
+        if matching_fast:
+            fast_identity = [
+                gateway.endpoint_identity(matching_fast[0]),
+                matching_fast[0].reasoning_effort,
+                gateway.effective_output_limit(locator_max_output_tokens),
+            ]
+        else:
+            fast_identity = "NO_SAME_DOMAIN_FAST"
+    tool_names_sorted = sorted(str(t.get("function", {}).get("name", "")) for t in tools_all)
+    hash_parts: list[Any] = [
+        [
+            {
+                "role": m["role"],
+                "content": gateway.redact_text(m["content"], track_stats=False),
+            }
+            for m in initial_messages
+        ],
+        layout,
+        gateway.effective_output_limit(max_output_tokens),
+        0.0,
+        enable_fast_locator,
+        tools_all,
+        tool_names_sorted,
+        max_steps,
+        max_readonly_calls_per_turn,
+        locator_active,
+        locator_max_steps if locator_active else None,
+        fast_identity,
+        primary.reasoning_effort,
+        _policy_version_hash(),
+    ]
+    if extra_cache_parts:
+        hash_parts.append(dict(extra_cache_parts))
+    params_digest = combined_sha256(*hash_parts)
+    return cache_context.key(ep_identity, params_digest), model_label
+
+
 def _to_frozen_trace(steps: list[AgentTraceStep]) -> list[ToolTraceStep]:
     """Explicitly convert internal AgentTraceStep list to AuditReport ToolTraceStep."""
     out: list[ToolTraceStep] = []
@@ -199,52 +264,21 @@ class BoundedCriticAgent:
         layout: str = "legacy",
         extra_cache_parts: Mapping[str, Any] | None = None,
     ) -> tuple[str | None, str | None]:
-        routes = self.gateway.routes_for_tier("strong")
-        if not routes:
-            return None, None
-        primary = routes[0]
-        ep_identity = self.gateway.endpoint_identity(primary)
-        model_label = self.gateway.redact_text(primary.model)
-        fast_identity: Any = None
-        if locator_active:
-            matching_fast = self.gateway.matching_endpoints_for_domain(
-                "fast", endpoint_trust_domain(primary)
-            )
-            if matching_fast:
-                fast_identity = [
-                    self.gateway.endpoint_identity(matching_fast[0]),
-                    matching_fast[0].reasoning_effort,
-                    self.gateway.effective_output_limit(self.locator_max_output_tokens),
-                ]
-            else:
-                fast_identity = "NO_SAME_DOMAIN_FAST"
-        tool_names_sorted = sorted(str(t.get("function", {}).get("name", "")) for t in tools_all)
-        hash_parts: list[Any] = [
-            [
-                {
-                    "role": m["role"],
-                    "content": self.gateway.redact_text(m["content"], track_stats=False),
-                }
-                for m in initial_messages
-            ],
-            layout,
-            self.gateway.effective_output_limit(self.max_output_tokens),
-            0.0,
-            self.enable_fast_locator,
+        return build_critic_cache_key(
+            self.gateway,
+            cache_context,
+            initial_messages,
             tools_all,
-            tool_names_sorted,
-            self.max_steps,
-            self.max_readonly_calls_per_turn,
-            locator_active,
-            self.locator_max_steps if locator_active else None,
-            fast_identity,
-            primary.reasoning_effort,
-            _policy_version_hash(),
-        ]
-        if extra_cache_parts:
-            hash_parts.append(dict(extra_cache_parts))
-        params_digest = combined_sha256(*hash_parts)
-        return cache_context.key(ep_identity, params_digest), model_label
+            max_steps=self.max_steps,
+            max_readonly_calls_per_turn=self.max_readonly_calls_per_turn,
+            enable_fast_locator=self.enable_fast_locator,
+            locator_max_steps=self.locator_max_steps,
+            locator_active=locator_active,
+            max_output_tokens=self.max_output_tokens,
+            locator_max_output_tokens=self.locator_max_output_tokens,
+            layout=layout,
+            extra_cache_parts=extra_cache_parts,
+        )
 
     @scope("session")
     def investigate(

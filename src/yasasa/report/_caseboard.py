@@ -39,16 +39,19 @@ def render_review_queue_markdown(
         )
     )
 
+    dropped_early_stop = sum(1 for h in cleaned.hypotheses if h.status == "DROPPED_EARLY_STOP")
+
     lines: list[str] = [
         "# Human Review Queue (`--audit-profile agent`)",
         "",
         f"> **Run ID**: `{_inline(cleaned.run_id)}` | "
         f"**Archetype**: `{cleaned.repo_archetype}` | "
         f"**Budget Profile**: `{cleaned.budget_profile}` | "
-        f"**Early Stopped**: `{cleaned.early_stopped}`",
+        f"**Early Stopped**: `{cleaned.early_stopped}` | "
+        f"Dropped (Early Stop): {dropped_early_stop}",
         ">",
         "> Defensive static-analysis queue only (contains **no exploit payloads**). "
-        "Items dropped by dedup or budget caps are recorded in `caseboard.json` only.",
+        "Items dropped by dedup, early stop, or budget caps are recorded in `caseboard.json` only.",
         "",
     ]
 

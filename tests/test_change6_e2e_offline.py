@@ -115,7 +115,7 @@ def test_loop_v2_soft_batch_overflow_dedup_isolation_raw_cap_and_turn_budget(
     tmp_path: Path,
 ) -> None:
     assert AGENT_LOOP_VERSION == "loop_v3"
-    assert TOOL_IMPL_VERSION == "tools_v3"
+    assert TOOL_IMPL_VERSION == "tools_v4"
     executed_keys: list[str] = []
     turn = 0
 
